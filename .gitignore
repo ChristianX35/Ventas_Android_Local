@@ -76,3 +76,23 @@ android-app/app/google-services.json
 
 # dataconnect generated files
 .dataconnect
+
+# Archivos privados y específicos de cada equipo
+*.aab
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+*.mobileprovision
+**/google-services.json
+**/local.properties
+**/keystore.properties
+**/key.properties
+**/serviceAccount*.json
+**/*firebase-adminsdk*.json
+.env.*
+.idea/
+.kotlin/
+.DS_Store
+/Informes/

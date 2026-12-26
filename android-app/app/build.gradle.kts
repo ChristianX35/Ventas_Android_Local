@@ -10,11 +10,21 @@ android {
     defaultConfig {
         applicationId = "com.gyg.ventas"
         minSdk = 24
-        targetSdk = 35
-        versionCode = 4
-        versionName = "1.3.0"
+        targetSdk = 36
+        versionCode = 22
+        versionName = "1.19.0"
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
+    val signingPassword = System.getenv("GYG_SIGN")
+    if (signingPassword != null) {
+        signingConfigs.create("production") {
+            storeFile = file(System.getProperty("user.home") + "/.android/gyg-production/ventas.p12")
+            storePassword = signingPassword
+            keyAlias = "ventas"
+            keyPassword = signingPassword
+        }
+        buildTypes.getByName("release").signingConfig = signingConfigs.getByName("production")
+    }
 }
 
 
@@ -24,9 +34,11 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.10.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0")
     implementation(platform("com.google.firebase:firebase-bom:35.1.0"))
+    implementation("com.google.firebase:firebase-appcheck-playintegrity")
     implementation("com.google.firebase:firebase-auth")
     implementation("com.google.firebase:firebase-firestore" )
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2")
@@ -34,5 +46,6 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.6.2")
     implementation("androidx.camera:camera-view:1.6.2")
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
+    implementation("com.google.mlkit:text-recognition:16.0.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

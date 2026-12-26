@@ -1,5 +1,7 @@
 # Ventas GYG
 
+[Trabajar desde Windows y Mac](EQUIPOS.md)
+
 Aplicación Android para apoyar la operación diaria de una tienda local. Permite registrar productos, mantener el stock al día y guardar las ventas realizadas durante cada jornada.
 
 > **En una frase:** una herramienta móvil para que una tienda lleve inventario y ventas desde Android, usando un único registro compartido en Firebase.

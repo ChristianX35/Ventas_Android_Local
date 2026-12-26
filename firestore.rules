@@ -2,46 +2,195 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() {
-      return request.auth != null;
-    }
-    function authorized() {
-      return signedIn() && exists(/databases/$(database)/documents/authorizedUsers/$(request.auth.uid));
+      return request.auth != null
+        && get(/databases/$(database)/documents/authorizedUsers/$(request.auth.uid)).data.enabled == true;
     }
 
-    match /authorizedUsers/{uid} {
-      allow get: if signedIn() && request.auth.uid == uid;
-      allow list, create, update, delete: if false;
+    function validPresentation(p) {
+      return p is map
+        && p.keys().hasOnly(['name', 'barcode', 'price', 'units'])
+        && p.keys().hasAll(['name', 'barcode', 'price', 'units'])
+        && p.name is string && p.name.size() > 0 && p.name.size() <= 50
+        && p.barcode is string && p.barcode.size() > 0 && p.barcode.size() <= 32
+        && p.price is int && p.price > 0 && p.price <= 100000000
+        && p.units is int && p.units > 1 && p.units <= 1000;
     }
 
+    function validProduct() {
+      let d = request.resource.data;
+      return d.keys().hasOnly([
+          'name', 'barcode', 'price', 'stock', 'minStock', 'active',
+          'presentations', 'presentationBarcodes', 'updatedAt', 'cost'
+        ])
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 120
+        && d.barcode is string && d.barcode.size() <= 32
+        && d.price is int && d.price > 0 && d.price <= 100000000
+        && d.stock is int && d.stock >= 0 && d.stock <= 10000000
+        && d.minStock is int && d.minStock >= 0 && d.minStock <= 10000000
+        && d.active is bool && d.updatedAt == request.time
+        && validCost(d)
+        && (!d.keys().hasAny(['presentations'])
+          || (d.presentations is list && d.presentations.size() <= 1
+            && (d.presentations.size() == 0 || validPresentation(d.presentations[0]))))
+        && (!d.keys().hasAny(['presentationBarcodes']) || d.presentationBarcodes is list);
+    }
+
+    function validCost(d) {
+      return d.get('cost', null) == null || (d.cost is int && d.cost >= 0 && d.cost <= 100000000);
+    }
+
+    function subtotal(line) {
+      let q = line.quantity;
+      let p = line.unitPrice;
+      let u = line.unitsPerSale;
+      let c = line.get('cost', null);
+      return line.size() == ('cost' in line ? 7 : 6)
+        && line.productId.matches('[A-Za-z0-9_-]{1,128}')
+        && line.name.matches('.{1,180}') && line.barcode.matches('.{0,32}')
+        && p is int && p > 0 && p <= 100000000
+        && q is int && q > 0 && q <= 10000
+        && u is int && u > 0 && u <= 1000
+        && (c == null || (c is int && c >= 0 && c <= 100000000))
+        ? q * p : -100000000000000;
+    }
+
+    function checkedPart(d) {
+      let rows = d.lines;
+      let n = rows.size();
+      return d.keys().hasOnly(['total','lines']) && n > 0 && n <= 7 && rows is list
+        && d.total is int && d.total > 0 && d.total <= 1000000000
+        && d.total == (n > 0 ? subtotal(rows[0]) : 0)
+          + (n > 1 ? subtotal(rows[1]) : 0)
+          + (n > 2 ? subtotal(rows[2]) : 0)
+          + (n > 3 ? subtotal(rows[3]) : 0)
+          + (n > 4 ? subtotal(rows[4]) : 0)
+          + (n > 5 ? subtotal(rows[5]) : 0)
+          + (n > 6 ? subtotal(rows[6]) : 0);
+    }
+
+    function part(id, rev, i, offset, count) {
+      return count > offset
+        ? getAfter(/databases/$(database)/documents/sales/$(id)/checks/$(rev + i)).data
+        : {'lines': [], 'total': 0};
+    }
+
+    function checkedParts(id,d) {
+      let rev = d.revision;
+      let n = d.lines.size();
+      let p0 = part(id, rev, '0', 0, n);
+      let p1 = part(id, rev, '1', 7, n);
+      let p2 = part(id, rev, '2', 14, n);
+      let p3 = part(id, rev, '3', 21, n);
+      let p4 = part(id, rev, '4', 28, n);
+      let p5 = part(id, rev, '5', 35, n);
+      let p6 = part(id, rev, '6', 42, n);
+      let p7 = part(id, rev, '7', 49, n);
+      return rev.matches('[a-zA-Z0-9]{20}') && n <= 56
+        && d.lines == p0.lines.concat(p1.lines).concat(p2.lines).concat(p3.lines).concat(p4.lines).concat(p5.lines).concat(p6.lines).concat(p7.lines)
+        && d.total == p0.total + p1.total + p2.total + p3.total + p4.total + p5.total + p6.total + p7.total;
+    }
+
+    function validSaleChunk(id) {
+      let d = request.resource.data;
+      let rows = d.lines;
+      let n = rows.size();
+      return d.keys().hasOnly(['dayKey', 'total', 'lines', 'createdAt', 'updatedAt', 'userId', 'payment', 'revision'])
+        && (!('payment' in d) || d.payment in ['Efectivo', 'Tarjeta', 'Transferencia'])
+        && d.dayKey is string && d.dayKey.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}')
+        && d.total is int && d.total > 0 && d.total <= 1000000000
+        && rows is list && n > 0
+        && ('revision' in d ? checkedParts(id,d) : (n <= 7 && d.total == (n > 0 ? subtotal(rows[0]) : 0)
+          + (n > 1 ? subtotal(rows[1]) : 0)
+          + (n > 2 ? subtotal(rows[2]) : 0)
+          + (n > 3 ? subtotal(rows[3]) : 0)
+          + (n > 4 ? subtotal(rows[4]) : 0)
+          + (n > 5 ? subtotal(rows[5]) : 0)
+          + (n > 6 ? subtotal(rows[6]) : 0)));
+    }
+
+    match /sales/{id}/checks/{key} {
+      allow create: if signedIn() && key.matches('[a-zA-Z0-9]{20}[0-7]') && checkedPart(request.resource.data)
+        && key.matches(getAfter(/databases/$(database)/documents/sales/$(id)).data.revision + '[0-7]');
+    }
+
+    function validExpense() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['dayKey', 'description', 'amount', 'category', 'source', 'createdAt', 'userId', 'supplier', 'folio', 'received', 'fromTill'])
+        && d.get('fromTill', false) is bool
+        && d.get('supplier', '') is string && d.get('supplier', '').size() <= 100
+        && (d.get('folio', '') == '' || (d.supplier.matches('[a-zA-Z0-9_-]+') && d.folio.matches('[A-Z0-9-]{1,32}')))
+        && d.get('folio', '') is string && d.get('folio', '').size() <= 32
+        && d.get('received', {}) is map && d.get('received', {}).size() <= 50
+        && d.dayKey is string && d.dayKey.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}')
+        && d.description is string && d.description.size() > 0 && d.description.size() <= 200
+        && d.amount is int && d.amount > 0 && d.amount <= 1000000000
+        && d.category is string && d.category.size() <= 60
+        && d.source is string && d.source.size() <= 60
+        && d.userId is string && d.userId.size() > 0;
+    }
+
+    // The shop team shares operational access, while documents still have
+    // bounded, typed fields to reject malformed writes from clients.
     match /products/{productId} {
       allow read: if signedIn();
-      allow create, update: if authorized()
-        && request.resource.data.keys().hasOnly(['name', 'barcode', 'price', 'stock', 'minStock', 'active', 'updatedAt'])
-        && request.resource.data.name is string
-        && request.resource.data.barcode is string
-        && request.resource.data.price is int && request.resource.data.price > 0
-        && request.resource.data.stock is int && request.resource.data.stock >= 0
-        && request.resource.data.minStock is int && request.resource.data.minStock >= 0
-        && request.resource.data.active is bool;
+      allow create, update: if signedIn() && validProduct();
       allow delete: if false;
     }
 
     match /sales/{saleId} {
       allow read: if signedIn();
-      allow create: if authorized()
-        && request.resource.data.keys().hasOnly(['dayKey', 'total', 'lines', 'createdAt', 'userId'])
-        && request.resource.data.dayKey is string
-        && request.resource.data.total is int && request.resource.data.total >= 0
-        && request.resource.data.lines is list && request.resource.data.lines.size() > 0
-        && request.resource.data.userId == request.auth.uid;
-      allow update: if authorized()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lines', 'total', 'updatedAt'])
-        && request.resource.data.lines is list && request.resource.data.lines.size() > 0
-        && request.resource.data.total is int && request.resource.data.total > 0
-        && request.resource.data.dayKey == resource.data.dayKey
-        && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.userId == resource.data.userId;
-      allow delete: if authorized();
+      allow create: if signedIn() && resource == null
+          && !exists(/databases/$(database)/documents/cancelledSales/$(saleId))
+          && request.resource.data.createdAt == request.time && request.resource.data.userId == request.auth.uid
+          && validSaleChunk(saleId);
+      allow update: if signedIn() && resource != null && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lines','total','updatedAt','revision'])
+          && validSaleChunk(saleId);
+      allow delete: if signedIn()
+        && !exists(/databases/$(database)/documents/cancelledSales/$(saleId))
+        && getAfter(/databases/$(database)/documents/cancelledSales/$(saleId)).data.sale == resource.data;
+    }
+
+    match /cancelledSales/{saleId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['sale', 'by', 'at'])
+        && request.resource.data.by == request.auth.uid && request.resource.data.at == request.time
+        && request.resource.data.sale == get(/databases/$(database)/documents/sales/$(saleId)).data
+        && !existsAfter(/databases/$(database)/documents/sales/$(saleId));
+    }
+
+    match /expenses/{expenseId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && validExpense()
+        && (request.resource.data.get('folio', '') == '' || expenseId == request.resource.data.supplier + '_' + request.resource.data.folio)
+        && request.resource.data.userId == request.auth.uid && request.resource.data.createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /suppliers/{id} {
+      allow read: if signedIn();
+      allow create, update: if signedIn()
+        && request.resource.data.keys().hasOnly(['name','phone','updatedAt'])
+        && request.resource.data.name is string && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 100
+        && request.resource.data.phone is string && request.resource.data.phone.size() <= 30
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    match /cashDays/{day}/closes/{id} {
+      allow read: if signedIn();
+      allow create: if signedIn() && day.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}')
+        && request.resource.data.keys().hasOnly(['report','createdAt','userId'])
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.report is string && request.resource.data.report.size() <= 4000;
+    }
+
+    match /authorizedUsers/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
     }
   }
 }
