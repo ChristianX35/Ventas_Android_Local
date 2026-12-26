@@ -1,6 +1,8 @@
 package com.gyg.ventas.data
 
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.Transaction
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
@@ -26,19 +28,44 @@ class StoreRepository {
             else update(snap.documents.sumOf { if (it.getBoolean("fromTill") == true) it.getLong("amount") ?: 0L else 0L })
         }
 
-    suspend fun saveClose(day: String, report: String) {
-        val ref = db.collection("cashDays").document(day).collection("closes").document()
+    private fun cashDay(day: String) = db.collection("cashDays").document(day)
+
+    private fun markMovement(tx: Transaction, day: String) {
+        tx.set(cashDay(day), mapOf("changedAt" to FieldValue.serverTimestamp()))
+    }
+
+    suspend fun saveClose(day: String, report: String, displayed: List<Sale>, outflow: Long): Boolean {
+        val ledger = cashDay(day)
+        val ref = ledger.collection("closes").document()
         val uid = requireNotNull(auth.currentUser).uid
-        db.runTransaction { tx ->
-            tx.set(ref, mapOf("userId" to uid, "report" to report, "createdAt" to FieldValue.serverTimestamp()))
-            Unit
+        // Read the marker before both server queries. A concurrent change invalidates the report.
+        val version = ledger.get(Source.SERVER).await().getTimestamp("changedAt")
+        val current = sales.whereEqualTo("dayKey", day).get(Source.SERVER).await()
+            .documents.map { it.toSale(day) }
+        val spent = expenses.whereEqualTo("dayKey", day).get(Source.SERVER).await()
+            .documents.sumOf { if (it.getBoolean("fromTill") == true) it.getLong("amount") ?: 0L else 0L }
+        if (spent != outflow || current.associateBy { it.id } != displayed.associateBy { it.id }) return false
+        return db.runTransaction { tx ->
+            if (tx.get(ledger).getTimestamp("changedAt") != version) return@runTransaction false
+            tx.set(ref, mapOf("userId" to uid, "report" to report, "createdAt" to FieldValue.serverTimestamp(),
+                "movementAt" to version))
+            true
         }.await()
     }
 
-    suspend fun latestClose(day: String): String =
-        db.collection("cashDays").document(day).collection("closes")
+    suspend fun latestClose(day: String): String {
+        val ledger = cashDay(day)
+        val close = ledger.collection("closes")
             .orderBy("createdAt", com.google.firebase.firestore.Query.Direction.DESCENDING).limit(1)
-            .get(com.google.firebase.firestore.Source.SERVER).await().documents.firstOrNull()?.getString("report").orEmpty()
+            .get(Source.SERVER).await().documents.firstOrNull() ?: return ""
+        val changed = ledger.get(Source.SERVER).await().getTimestamp("changedAt")
+        val notice = when {
+            !close.contains("movementAt") -> "Cierre anterior sin verificación de movimientos."
+            changed != close.getTimestamp("movementAt") -> "Hay movimientos posteriores. Vuelve a cuadrar la caja."
+            else -> ""
+        }
+        return listOf(notice, close.getString("report").orEmpty()).filter { it.isNotBlank() }.joinToString("\n\n")
+    }
 
     private val auth = FirebaseAuth.getInstance()
     private val zone = ZoneId.of("America/Santiago")
@@ -63,38 +90,48 @@ class StoreRepository {
 
     suspend fun addExpense(description: String, amount: Long, category: String, source: String, delivery: Delivery, dayKey: String = todayKey()) {
         require(description.isNotBlank()) { "Escribe el detalle del gasto." }
-        require(amount > 0) { "El monto debe ser mayor que cero." }
+        require(amount in 1L..1_000_000_000L) { "Revisa el monto en pesos." }
         val uid = auth.currentUser?.uid ?: error("La sesión expiró. Inicia sesión nuevamente.")
         val vendor = delivery.supplier
         val folio = delivery.folio.trim().uppercase()
         require(folio.isBlank() || vendor != null && folio.matches(Regex("[A-Z0-9-]{1,32}"))) { "Selecciona proveedor y revisa el folio." }
         val ref = if (folio.isBlank()) expenses.document() else expenses.document("${vendor!!.id}_$folio")
-        require(delivery.units.size <= 50 && delivery.units.values.all { it in 1L..10000000L })
+        val units = delivery.units.toMap()
+        val formats = delivery.formats.groupBy { it.id }
+        require(units.size <= 50 && units.values.all { it in 1L..10_000_000L }) {
+            "Revisa las cantidades. Se admiten hasta 50 productos distintos por recepción."
+        }
+        require(formats.isEmpty() || formats.keys == units.keys) { "Revisa los productos recibidos y sus formatos." }
         db.runTransaction { tx ->
             check(!tx.get(ref).exists()) { "Esta factura ya se registró para el proveedor." }
             if (vendor != null) {
                 val current = tx.get(db.collection("suppliers").document(vendor.id))
                 check(current.exists() && current.getString("name") == vendor.name) { "El proveedor cambió. Selecciónalo nuevamente." }
             }
-            val receipts = delivery.units.map { (id, qty) ->
+            val receipts = units.map { (id, qty) ->
                 val product = tx.get(products.document(id))
                 check(product.exists() && product.getBoolean("active") == true) { "Revisa los productos recibidos." }
-                delivery.formats.filter { it.id == id }.forEach { item ->
+                formats[id].orEmpty().forEach { item ->
+                    check(product.getString("name") == item.name) {
+                        "Cambió el producto ${item.name}. Quítalo y vuelve a agregarlo."
+                    }
                     val matches = if (item.unitsPerSale == 1L) product.getString("barcode").orEmpty() == item.barcode
                     else (product.get("presentations") as? List<*>)?.any { raw ->
                         val pack = raw as? Map<*, *>
-                        pack?.get("barcode") == item.barcode && pack?.get("units") == item.unitsPerSale
+                        pack?.get("barcode") == item.barcode && pack.get("units") == item.unitsPerSale
                     } == true
                     check(matches) { "Cambió el formato de ${item.name}. Quítalo y vuelve a agregarlo." }
                 }
-                val stock = requireNotNull(product.getLong("stock")) + qty
-                require(stock <= 10000000L) { "Cantidad demasiado alta." }
-                product.reference to stock
+                val stock = product.get("stock") as? Long
+                check(stock != null && stock in 0L..10_000_000L) { "Revisa el stock en el inventario." }
+                require(qty <= 10_000_000L - stock) { "Cantidad demasiado alta." }
+                product.reference to (stock + qty)
             }
             receipts.forEach { (product, stock) -> tx.update(product, "stock", stock, "updatedAt", FieldValue.serverTimestamp()) }
+            markMovement(tx, dayKey)
             tx.set(ref, mapOf("dayKey" to dayKey, "description" to description.trim(), "amount" to amount,
                 "category" to category, "source" to source, "createdAt" to FieldValue.serverTimestamp(), "userId" to uid,
-                "fromTill" to delivery.fromTill, "supplier" to vendor?.id.orEmpty(), "folio" to folio, "received" to delivery.units))
+                "fromTill" to delivery.fromTill, "supplier" to vendor?.id.orEmpty(), "folio" to folio, "received" to units))
             Unit
         }.await()
     }
@@ -178,22 +215,41 @@ class StoreRepository {
             "presentationBarcodes" to product.presentations.map { it.barcode.trim() },
             "updatedAt" to FieldValue.serverTimestamp()
         )
-        if (product.id.isBlank()) products.add(data).await()
-        else db.runTransaction { tx ->
-            val ref = products.document(product.id)
-            val latest = tx.get(ref)
-            check(latest.exists() && latest.getBoolean("active") != false) { "Producto retirado. Revisa el inventario." }
-            val stock = latest.getLong("stock") ?: 0L
-            check(product.stock == original.stock || stock == original.stock) {
-                "El stock cambió a $stock. Cierra y vuelve a abrir el producto antes de ajustarlo."
+        val creating = product.id.isBlank()
+        val ref = if (creating) products.document() else products.document(product.id)
+        val oldCodes = if (creating) emptySet() else
+            (listOf(original.barcode) + original.presentations.map { it.barcode }).filter { it.isNotBlank() }.toSet()
+        val reservations = (oldCodes + allBarcodes).associateWith { code ->
+            db.collection("barcodeOwners").document("b" + code.replace("%", "%25").replace("/", "%2F"))
+        }
+        db.runTransaction { tx ->
+            val owners = reservations.mapValues { tx.get(it.value).getString("productId") }
+            check(allBarcodes.all { owners[it] == null || owners[it] == ref.id }) {
+                "Otro producto ya utiliza ese código de barras."
             }
-            check(latest.getLong("cost") == original.cost && latest.getLong("price") == original.price && latest.getString("name") == original.name &&
-                latest.getString("barcode").orEmpty() == original.barcode &&
-                (latest.getLong("minStock") ?: 0L) == original.minStock &&
-                (latest.get("presentations") ?: emptyList<Any>()) == original.presentations.map {
-                    mapOf("name" to it.name, "barcode" to it.barcode, "units" to it.units, "price" to it.price)
-                }) { "Otra persona editó este producto. Vuelve a abrirlo para ver los cambios." }
-            tx.set(ref, if (product.stock == original.stock) data + ("stock" to stock) else data)
+            val saved = if (creating) data else {
+                val latest = tx.get(ref)
+                check(latest.exists() && latest.getBoolean("active") != false) { "Producto retirado. Revisa el inventario." }
+                val stock = latest.getLong("stock") ?: 0L
+                check(product.stock == original.stock || stock == original.stock) {
+                    "El stock cambió a $stock. Cierra y vuelve a abrir el producto antes de ajustarlo."
+                }
+                check(latest.getLong("cost") == original.cost && latest.getLong("price") == original.price && latest.getString("name") == original.name &&
+                    latest.getString("barcode").orEmpty() == original.barcode &&
+                    (latest.getLong("minStock") ?: 0L) == original.minStock &&
+                    (latest.get("presentations") ?: emptyList<Any>()) == original.presentations.map {
+                        mapOf("name" to it.name, "barcode" to it.barcode, "units" to it.units, "price" to it.price)
+                    }) { "Otra persona editó este producto. Vuelve a abrirlo para ver los cambios." }
+                if (product.stock == original.stock) data + ("stock" to stock) else data
+            }
+            for ((code, reservation) in reservations) {
+                if (code in allBarcodes && owners[code] == null) {
+                    tx.set(reservation, mapOf("productId" to ref.id, "code" to code))
+                } else if (code !in allBarcodes && owners[code] == ref.id) {
+                    tx.delete(reservation)
+                }
+            }
+            tx.set(ref, saved)
             Unit
         }.await()
     }
@@ -267,6 +323,7 @@ class StoreRepository {
             }
             val lines = saleLines.map { mapOf("productId" to it.productId, "name" to it.name, "barcode" to it.barcode, "unitPrice" to it.unitPrice, "quantity" to it.quantity, "unitsPerSale" to it.unitsPerSale, "cost" to it.cost) }
             val revision = if (lines.size > 7) mapOf("revision" to writeChecks(tx, saleRef, lines)) else emptyMap()
+            markMovement(tx, dayKey)
             tx.set(saleRef, revision + mapOf("payment" to payment, "dayKey" to dayKey, "total" to total, "lines" to lines, "createdAt" to FieldValue.serverTimestamp(), "userId" to uid))
             saleRef.id
         }.await()
@@ -317,6 +374,7 @@ class StoreRepository {
             val rows = finalLines.map { mapOf("productId" to it.productId, "name" to it.name, "barcode" to it.barcode, "unitPrice" to it.unitPrice, "quantity" to it.quantity, "unitsPerSale" to it.unitsPerSale, "cost" to it.cost) }
             val revision = if (rows.size > 7) mapOf("revision" to writeChecks(tx, saleRef, rows))
                 else if (saleSnapshot.contains("revision")) mapOf("revision" to FieldValue.delete()) else emptyMap()
+            markMovement(tx, original.dayKey)
             tx.update(saleRef, revision + mapOf(
                 "lines" to rows,
                 "total" to total,
@@ -350,6 +408,7 @@ class StoreRepository {
             tx.set(db.collection("cancelledSales").document(original.id), mapOf(
                 "sale" to requireNotNull(saleSnapshot.data), "by" to requireNotNull(auth.currentUser).uid,
                 "at" to FieldValue.serverTimestamp()))
+            markMovement(tx, original.dayKey)
             tx.delete(saleRef)
         }.await()
     }

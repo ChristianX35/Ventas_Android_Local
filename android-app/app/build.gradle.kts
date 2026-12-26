@@ -14,6 +14,7 @@ android {
         versionCode = 22
         versionName = "1.19.0"
     }
+    compileOptions { isCoreLibraryDesugaringEnabled = true }
     buildFeatures { compose = true; buildConfig = true }
     val signingPassword = System.getenv("GYG_SIGN")
     if (signingPassword != null) {
@@ -29,6 +30,8 @@ android {
 
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
     implementation(platform("androidx.compose:compose-bom:2025.11.00"))
     implementation("androidx.activity:activity-compose:1.12.0")
     implementation("androidx.compose.ui:ui")

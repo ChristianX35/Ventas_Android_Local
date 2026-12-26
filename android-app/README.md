@@ -1,10 +1,20 @@
 # Ventas GYG (Android)
 
-Aplicación Android nativa en Kotlin y Jetpack Compose para inventario, ventas e historial diario conectada al proyecto Firebase `ventas-gyg`.
+Aplicación Android nativa en Kotlin y Jetpack Compose para inventario, ventas, gastos e historial diario.
+
+## Leer una factura
+
+1. Abre **⋮ → Gastos y compras → Leer factura** y permite el acceso a la cámara. Incluye el encabezado, el folio y el total. Toca la imagen para enfocar.
+2. Pulsa **Leer factura** y revisa el monto en pesos chilenos. **Ver texto** muestra la lectura completa y **Repetir foto** permite cambiar la captura. Si falta el total o se leen dos importes finales distintos, el campo queda vacío para completarlo a mano.
+3. Revisa el proveedor y el folio. Solo se selecciona automáticamente un proveedor cuando el nombre coincide de forma inequívoca. Para comprobar duplicados se necesitan el proveedor del catálogo y el folio.
+4. Marca **Pagado con efectivo de caja** solo si corresponde. Para recibir mercadería, activa **Sumar mercadería al inventario** e indica los productos y cantidades por unidad o pack. Las líneas de la factura no se agregan automáticamente.
+5. Confirma con **Guardar gasto**. La fecha corresponde al día del registro en Chile. Si el gasto contiene mercadería, el gasto y el cambio de stock se guardan en una transacción.
+
+El reconocimiento se realiza en el dispositivo. La foto y el texto completo de la lectura no se guardan en Firestore. Los datos del formulario se conservan en memoria al girar el equipo. Puedes usar **Añadir gasto** sin cámara.
 
 ## Compilar la APK
 
-En PowerShell, desde esta carpeta (`android-app`):
+Para comprobar el código sin configuración de producción, consulta las [pruebas locales](../tests/README.md). Para compilar una instalación conectada, coloca la configuración del proyecto elegido en `app/google-services.json`. En PowerShell, desde esta carpeta (`android-app`), ejecuta
 
 ```powershell
 .\gradlew.bat assembleDebug
@@ -22,11 +32,11 @@ adb install -r .\app\build\outputs\apk\debug\app-debug.apk
 
 1. En Firebase Console, en `ventas-gyg`, habilita **Authentication > Sign-in method > Email/Password**.
 2. Crea manualmente la cuenta propietaria desde **Authentication > Users > Add user**. La app no ofrece registro público.
-3. Revisa el archivo `..\firestore.rules` y publícalo en Firebase Console o con Firebase CLI. No se ha desplegado desde este proyecto.
-4. En Firestore, crea `authorizedUsers/{UID_DE_LA_CUENTA}` (documento vacío); usa el UID que aparece en Authentication. Las reglas permiten leer solo el propio documento y bloquean su creación desde la app.
+3. Revisa `..\firestore.rules` y la [actualización coordinada](../tests/README.md#actualización-coordinada) antes de aplicar cambios en una tienda en uso.
+4. En Firestore, crea `authorizedUsers/{UID_DE_LA_CUENTA}` con el campo booleano `enabled` en `true`. Usa el UID que aparece en Authentication. Las reglas permiten leer solo el propio documento y bloquean su creación desde la app.
 5. Instala e inicia sesión con ese correo y contraseña.
 
-La regla temporal anterior permitía que cualquier persona leyera y modificara la base de datos. Reemplazamos el archivo local por reglas que exigen usuario autenticado y autorizado; hasta que se publiquen, Firebase seguirá aplicando las reglas que ya están en la nube. No uses información real hasta completar esos pasos.
+La edición del archivo local no publica las reglas. Prueba el conjunto de aplicación y reglas en un entorno aislado antes de usar datos reales.
 
 ## Funciones
 
@@ -36,7 +46,7 @@ La regla temporal anterior permitía que cualquier persona leyera y modificara l
 - Ventas: carrito y confirmación atómica con Firestore; se revisa el stock actual y se descuenta junto con la creación de la venta.
 - Historial: total y cantidad de ventas por día, selección de fecha y detalle de artículos. Las ventas se pueden corregir por línea o anular; las diferencias se reflejan en el inventario y en el total diario.
 - Zona horaria de negocio `America/Santiago`. No imprime tickets.
-- Los productos se retiran del inventario marcándolos inactivos para conservar las líneas históricas; las ventas son de solo lectura después de crearse.
+- Los productos se retiran del inventario marcándolos inactivos para conservar las líneas históricas.
 
 ## Datos almacenados
 
