@@ -28,6 +28,7 @@ def verify(project):
     shutil.copytree(SOURCE, project, ignore=shutil.ignore_patterns(
         ".gradle", ".kotlin", ".idea", "build", "google-services.json", "*.p12", "*.jks",
         "*.keystore", "local.properties", "key.properties", "keystore.properties", "*.hprof",
+        "*.apk", "*.aab", "*.zip",
     ))
     local = SOURCE / "local.properties"
     if local.is_file():
@@ -57,5 +58,11 @@ def verify(project):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="ventas-android-") as directory:
-        raise SystemExit(verify(Path(directory) / "android-app"))
+    # Some bundled OCR assets exceed Windows' legacy path limit during cleanup.
+    # Use an extended path only for Python's temporary directory management.
+    base = os.path.abspath(tempfile.gettempdir())
+    if os.name == "nt" and not base.startswith("\\\\"):
+        base = "\\\\?\\" + base
+    with tempfile.TemporaryDirectory(prefix="ventas-android-", dir=base) as directory:
+        normal = directory[4:] if directory.startswith("\\\\?\\") else directory
+        raise SystemExit(verify(Path(normal) / "android-app"))

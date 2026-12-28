@@ -20,10 +20,15 @@ internal fun ReceiptItems(
     received: Map<String, Long>, onError: (String) -> Unit
 ) {
     var search by remember { mutableStateOf("") }
+    val latest by rememberUpdatedState(products)
     fun include(item: Product) {
         val key = cartKey(item)
-        val count = quantities[key]?.toLongOrNull() ?: 0L
-        if (count >= 10000000L || (item.id !in received && received.size >= 50)) {
+        if (formats[key]?.sameFormat(item) == false) {
+            onError("Cambió el formato de ${item.name}. Quítalo y vuelve a agregarlo.")
+            return
+        }
+        val count = if (key in quantities) quantities[key]?.toLongOrNull() else 0L
+        if (count == null || count !in 0L..9_999_999L || (item.id !in received && received.size >= 50)) {
             onError("Revisa la cantidad. Máximo 50 productos distintos por recepción.")
             return
         }
@@ -34,10 +39,9 @@ internal fun ReceiptItems(
     }
     OutlinedButton(enabled = !saving, modifier = Modifier.fillMaxWidth(), onClick = {
         scan { code ->
-            val matches = products.mapNotNull { if (it.active) it.optionForBarcode(code) else null }
-            if (matches.size > 1) { onError("Código duplicado. Revisa el inventario."); return@scan }
-            val item = matches.singleOrNull()
-            if (item == null) onError("Código sin producto activo. Revisa el inventario.") else include(item)
+            val match = latest.lookupLabel(code)
+            val problem = match.rejection(ScanUse.RECEIPT, null, emptyMap())
+            if (problem != null) onError(problem) else match.item?.let(::include)
         }
     }) { Text("Escanear unidad o pack") }
     OutlinedTextField(search, { search = it }, label = { Text("Nombre o código") },
@@ -67,6 +71,8 @@ internal fun ReceiptItems(
                 TextButton(enabled = !saving, onClick = { quantities.remove(key); formats.remove(key); onError("") }) { Text("Quitar") }
             }
         }
-        if (current != null) Text("Stock  ${current.stock} + $units = ${current.stock + units}", color = MaterialTheme.colorScheme.primary)
+        val problem = current.receiptWarning(formats.values.filter { it.id == id }, units)
+        if (problem != null) Text(problem, color = MaterialTheme.colorScheme.error)
+        else if (current != null) Text("Stock  ${current.stock} + $units = ${current.stock + units}", color = MaterialTheme.colorScheme.primary)
     }
 }

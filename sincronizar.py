@@ -24,7 +24,8 @@ if git("status", "--porcelain", output=True):
     if not message:
         sys.exit("Escribe una descripción al volver a ejecutar el comando.")
     git("add", "--", "android-app", "firestore.rules", "firestore.indexes.json", "firebase.json",
-        ".gitignore", ".gitattributes", "README.md", "EQUIPOS.md", "sincronizar.py")
+        ".gitignore", ".gitattributes", "README.md", "EQUIPOS.md", "sincronizar.py",
+        "tests/verificar_android.py")
     if git("diff", "--cached", "--name-only", output=True):
         git("commit", "-m", message)
 if git("status", "--porcelain", output=True):

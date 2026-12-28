@@ -11,8 +11,8 @@ android {
         applicationId = "com.gyg.ventas"
         minSdk = 24
         targetSdk = 36
-        versionCode = 23
-        versionName = "1.20.0"
+        versionCode = 25
+        versionName = "1.20.2"
     }
     compileOptions { isCoreLibraryDesugaringEnabled = true }
     buildFeatures { compose = true; buildConfig = true }

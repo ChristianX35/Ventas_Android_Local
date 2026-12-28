@@ -34,69 +34,108 @@ import com.gyg.ventas.data.Product
 
 @Composable
 internal fun SalesScreen(
-    products: List<Product>, cart: Map<String, Pair<Product, Long>>, onQty: (Product, Long) -> Unit,
-    onSearch: (String) -> Unit, query: String, onScan: () -> Unit, busy: Boolean,
+    products: List<Product>, cart: EditableCart, onSearch: (String) -> Unit, query: String,
+    busy: Boolean, catalogReady: Boolean, onNotice: (String?) -> Unit,
     onConfirm: (Long?, String) -> Unit
 ) {
+    val catalog = remember(products) { products.filter { it.active } }
+    val changes = if (catalogReady && !busy) cart.revisions(products) else emptyList()
+    val blocked = busy || !catalogReady || changes.isNotEmpty()
     val reserved = cart.values.groupBy { it.first.id }.mapValues { (_, rows) -> rows.sumOf { it.first.unitsPerSale * it.second } }
     val shortage = cart.values.firstOrNull { reserved.getValue(it.first.id) > it.first.stock }?.first
-    val total = cart.values.sumOf { it.first.price * it.second }
-    val units = reserved.values.sum()
-    var calculator by remember(cart.toMap()) { mutableStateOf(false) }
-    var paying by remember(cart.toMap()) { mutableStateOf(false) }
+    val total = cart.amount()
+    val units = cart.unitCount()
+    var calculator by remember(cart.toMap(), blocked) { mutableStateOf(false) }
+    var paying by remember(cart.toMap(), blocked) { mutableStateOf(false) }
+    var scanning by remember(changes.isNotEmpty(), busy) { mutableStateOf(false) }
+    var editing by remember(cart.toMap(), blocked) { mutableStateOf<Product?>(null) }
+    var clearing by remember(cart.toMap(), busy) { mutableStateOf(false) }
+    var reviewing by remember(changes) { mutableStateOf(changes.isNotEmpty()) }
     val warning = when {
-        shortage != null -> "Stock insuficiente para ${shortage.name}. Reduce la cantidad."
+        changes.isNotEmpty() -> "Hay cambios pendientes de revisión."
+        !catalogReady -> "El carrito se conserva mientras vuelve la conexión."
+        shortage != null -> "Quedan ${shortage.stock} un. de ${shortage.name}. Reduce la cantidad."
         cart.size > 56 -> "Máximo 56 productos o formatos distintos por venta."
         cart.values.any { it.second > 10_000L } -> "Máximo 10.000 por formato."
         total > 1_000_000_000L -> "La venta supera el monto permitido."
         else -> ""
     }
     val ready = cart.isNotEmpty() && warning.isEmpty() && !busy
+    fun adjust(item: Product, delta: Long): String? {
+        if (busy) return "Espera a que termine el cobro."
+        if (delta <= 0) return cart.change(item, delta)
+        if (blocked) return "Revisa el inventario antes de agregar productos."
+        val latest = products.firstOrNull { it.id == item.id }?.optionForBarcode(item.barcode)
+        if (latest == null || !item.sameOffer(latest)) return "El producto cambió. Vuelve a seleccionarlo."
+        return cart.change(latest, delta)
+    }
+    val onQty: (Product, Long) -> Unit = { item, delta -> onNotice(adjust(item, delta)) }
+    val onScan: () -> Unit = { onNotice(null); scanning = true }
+    fun emptyCart() {
+        cart.clear()
+        onSearch("")
+        onNotice(null)
+    }
     val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         // Keep the search field in the same composition when the keyboard changes the height.
         val wide = maxWidth >= 520.dp
-        val cartLimit = maxHeight * .56f
+        val cartLimit = (maxHeight * .58f).coerceAtMost((maxHeight - 102.dp).coerceAtLeast(0.dp))
         val cartPanel = @Composable { modifier: Modifier ->
-            SaleCart(modifier, cart, reserved, total, units, warning, ready, busy, wide, onQty,
+            SaleCart(modifier, cart, total, units, warning, ready, busy, blocked, wide, onQty,
+                onEdit = { editing = it }, onClear = { clearing = true },
+                onReview = if (changes.isNotEmpty()) ({ reviewing = true }) else null,
                 onChange = { calculator = true }, onPay = { paying = true })
         }
         if (wide) {
             Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                ProductCatalog(Modifier.weight(1.15f), products, reserved, onQty, query, onSearch, onScan, busy)
+                ProductCatalog(Modifier.weight(1.15f), catalog, cart, onQty, query, onSearch, onScan, blocked)
                 cartPanel(Modifier.weight(1f))
             }
         } else {
             Column(Modifier.fillMaxSize()) {
-                ProductCatalog(Modifier.weight(1f), products, reserved, onQty, query, onSearch, onScan, busy)
+                ProductCatalog(Modifier.weight(1f), catalog, cart, onQty, query, onSearch, onScan, blocked)
                 if (!typing) cartPanel(Modifier.heightIn(max = cartLimit))
             }
         }
     }
     if (calculator && ready) ChangeDialog(total, { calculator = false }) { change ->
-        calculator = false
-        onConfirm(change, "Efectivo")
+        if (calculator) {
+            calculator = false
+            onConfirm(change, "Efectivo")
+        }
     }
-    if (paying && ready) AlertDialog(
-        onDismissRequest = { paying = false },
-        title = { Text("Cobrar " + clp(total)) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Selecciona el pago recibido para registrar la venta.")
-                listOf("Efectivo", "Tarjeta", "Transferencia").forEach { payment ->
-                    Button(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = {
-                        paying = false
-                        onConfirm(null, payment)
-                    }) { Text(payment) }
-                }
-                TextButton(onClick = { paying = false; calculator = true }) { Text("Calcular vuelto") }
-            }
-        }, confirmButton = { TextButton(onClick = { paying = false }) { Text("Volver") } })
+    if (paying && ready) PaymentDialog(cart, close = { paying = false }, cash = {
+        paying = false
+        calculator = true
+    }, register = { method ->
+        if (paying) {
+            paying = false
+            onConfirm(null, method)
+        }
+    })
+    if (scanning) BarcodeScannerDialog(products, onBarcode = {}, onDismiss = { scanning = false },
+        use = ScanUse.SALE, cart = cart, catalogReady = catalogReady, onAdd = ::adjust)
+    editing?.let { item ->
+        EditCartLine(item, cart, close = { editing = null }, change = { delta ->
+            editing = null
+            onQty(item, delta)
+        })
+    }
+    if (reviewing && changes.isNotEmpty()) ReviewCart(changes, apply = {
+        changes.forEach { it.applyTo(cart) }
+        onNotice(null)
+    }, clear = ::emptyCart, close = { reviewing = false })
+    if (clearing && !busy) AlertDialog(onDismissRequest = { clearing = false },
+        title = { Text("¿Vaciar el carrito?") },
+        text = { Text("Se quitarán ${cart.unitCount()} un. de esta venta pendiente. El inventario se mantiene igual.") },
+        confirmButton = { Button(onClick = { clearing = false; emptyCart() }) { Text("Sí, vaciar") } },
+        dismissButton = { TextButton(onClick = { clearing = false }) { Text("Cancelar") } })
 }
 
 @Composable
 private fun ProductCatalog(
-    modifier: Modifier, products: List<Product>, reserved: Map<String, Long>, onQty: (Product, Long) -> Unit,
+    modifier: Modifier, products: List<Product>, cart: Cart, onQty: (Product, Long) -> Unit,
     query: String, onSearch: (String) -> Unit, onScan: () -> Unit, busy: Boolean
 ) {
     val filtered = remember(products, query) { searchProducts(products, query) }
@@ -145,7 +184,8 @@ private fun ProductCatalog(
                     if (query.isBlank()) "Agrega el primer producto en Inventario." else "Prueba con otro nombre o código.")
             }
             items(filtered, key = { it.id }) { p ->
-                val available = (p.stock - reserved.getOrDefault(p.id, 0L)).coerceAtLeast(0L)
+                val capacity = cart.capacityFor(p)
+                val available = capacity.available
                 Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface, RoundedCornerShape(16.dp))
                     .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -162,15 +202,17 @@ private fun ProductCatalog(
                         }
                         Text(clp(p.price), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.primary)
-                        FilledTonalIconButton(onClick = { focus.clearFocus(); onQty(p, 1) }, enabled = !busy && available > 0,
+                        FilledTonalIconButton(onClick = { focus.clearFocus(); onQty(p, 1) }, enabled = !busy && capacity.maximum > 0,
                             colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
                             Icon(Icons.Filled.Add, "Añadir una unidad de ${p.name}")
                         }
                     }
                     p.presentations.forEach { pack ->
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(top = 5.dp))
-                        TextButton(enabled = !busy && available >= pack.units, modifier = Modifier.fillMaxWidth(),
-                            onClick = { focus.clearFocus(); p.optionForBarcode(pack.barcode)?.let { onQty(it, 1) } },
+                        val option = p.optionForBarcode(pack.barcode)
+                        TextButton(enabled = !busy && option != null && cart.capacityFor(option).maximum > 0,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            onClick = { focus.clearFocus(); option?.let { onQty(it, 1) } },
                             contentPadding = PaddingValues(start = 0.dp, end = 12.dp)) {
                             Text("${pack.name} · ${pack.units} un.", Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Text(clp(pack.price), fontWeight = FontWeight.Bold)
@@ -186,12 +228,14 @@ private fun ProductCatalog(
 
 @Composable
 private fun SaleCart(
-    modifier: Modifier, cart: Map<String, Pair<Product, Long>>, reserved: Map<String, Long>, total: Long,
-    units: Long, warning: String, ready: Boolean, busy: Boolean, wide: Boolean,
-    onQty: (Product, Long) -> Unit, onChange: () -> Unit, onPay: () -> Unit
+    modifier: Modifier, cart: Cart, total: Long,
+    units: Long, warning: String, ready: Boolean, busy: Boolean, blocked: Boolean, wide: Boolean,
+    onQty: (Product, Long) -> Unit, onEdit: (Product) -> Unit, onClear: () -> Unit,
+    onReview: (() -> Unit)?, onChange: () -> Unit, onPay: () -> Unit
 ) {
     var expanded by remember { mutableStateOf(true) }
-    Column(modifier.verticalScroll(rememberScrollState())) {
+    BoxWithConstraints(modifier) {
+        val compact = maxHeight < 220.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
         if (cart.isEmpty()) {
             Row(Modifier.fillMaxWidth().padding(vertical = 10.dp)
                 .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(16.dp)).padding(16.dp),
@@ -201,7 +245,8 @@ private fun SaleCart(
                 Text(clp(0), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
             }
         } else {
-            Column(Modifier.fillMaxWidth().padding(vertical = 6.dp).clip(RoundedCornerShape(18.dp))
+            val shell = if (compact) Modifier.verticalScroll(rememberScrollState()) else Modifier
+            Column(shell.fillMaxWidth().padding(vertical = 6.dp).clip(RoundedCornerShape(18.dp))
                 .background(MaterialTheme.colorScheme.primary).padding(horizontal = 14.dp)) {
                 Row(Modifier.fillMaxWidth().clickable(onClickLabel = if (expanded) "Contraer carrito" else "Expandir carrito") {
                     expanded = !expanded
@@ -209,15 +254,22 @@ private fun SaleCart(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Filled.ShoppingCart, null, tint = Color.White, modifier = Modifier.size(20.dp))
                     Text(if (units == 1L) "1 unidad" else "$units unidades", Modifier.weight(1f), color = Color.White,
-                        style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
-                    Text(clp(total), color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(clp(total), color = Color.White,
+                        style = if (total >= 10_000_000L) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold)
+                    IconButton(onClick = onClear, enabled = !busy, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Filled.Close, "Vaciar carrito", tint = Color.White)
+                    }
                     Text(if (expanded) "▴" else "▾", color = Color.White)
                 }
                 if (expanded || warning.isNotEmpty()) {
                     HorizontalDivider(color = Color.White.copy(alpha = .18f))
-                    Column(Modifier.heightIn(max = if (wide) 320.dp else 144.dp).verticalScroll(rememberScrollState())) {
+                    val lines = if (compact) Modifier else Modifier.weight(1f, fill = false)
+                    Column(lines.heightIn(max = if (wide) 480.dp else 184.dp).verticalScroll(rememberScrollState())) {
                         cart.values.forEach { (p, qty) ->
-                            val name = if (p.unitsPerSale > 1) "Pack de ${p.unitsPerSale} · ${p.name} · ${p.saleLabel}" else p.name
+                            val name = if (p.unitsPerSale > 1) "${p.name} · ${p.formatName()}" else p.name
                             Text(name, Modifier.fillMaxWidth().padding(top = 4.dp), color = Color.White, maxLines = 2,
                                 overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -225,8 +277,13 @@ private fun SaleCart(
                                     modifier = Modifier.semantics { contentDescription = "Quitar uno de $name" }) {
                                     Text("−", style = MaterialTheme.typography.titleLarge, color = Color.White)
                                 }
-                                Text("$qty", fontWeight = FontWeight.Bold, color = Color.White)
-                                val canAdd = !busy && qty < 10_000L && reserved.getValue(p.id) + p.unitsPerSale <= p.stock
+                                TextButton(onClick = { onEdit(p) }, enabled = !blocked, contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.semantics { contentDescription = "Editar cantidad de $name, $qty" },
+                                    colors = ButtonDefaults.textButtonColors(contentColor = Color.White,
+                                        containerColor = Color.White.copy(alpha = .13f), disabledContentColor = Color.White)) {
+                                    Text("$qty", fontWeight = FontWeight.Bold)
+                                }
+                                val canAdd = !blocked && cart.capacityFor(p).maximum > 0L
                                 IconButton(onClick = { onQty(p, 1) }, enabled = canAdd) {
                                     Icon(Icons.Filled.Add, "Sumar uno de $name", tint = Color.White.copy(alpha = if (canAdd) 1f else .4f))
                                 }
@@ -237,8 +294,13 @@ private fun SaleCart(
                         }
                     }
                 }
-                if (warning.isNotEmpty()) Text(warning, color = Color(0xFFFFD486), style = MaterialTheme.typography.bodySmall)
-                Row(Modifier.fillMaxWidth().padding(top = 5.dp, bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (warning.isNotEmpty()) Text(warning, color = Color(0xFFFFD486),
+                    modifier = Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall)
+                if (onReview != null) {
+                    Button(onClick = onReview, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary,
+                            contentColor = MaterialTheme.colorScheme.onSecondary)) { Text("Revisar cambios") }
+                } else Row(Modifier.fillMaxWidth().padding(top = 5.dp, bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(enabled = ready, onClick = { onChange() }, modifier = Modifier.weight(0.85f).heightIn(min = 48.dp),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                         shape = RoundedCornerShape(12.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)) { Text("Vuelto") }

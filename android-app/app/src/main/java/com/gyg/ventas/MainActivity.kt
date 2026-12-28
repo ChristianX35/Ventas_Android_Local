@@ -13,7 +13,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -37,31 +36,25 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.TextStyle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.google.firebase.auth.FirebaseAuth
 import com.gyg.ventas.data.Product
 import com.gyg.ventas.data.Supplier
-import com.gyg.ventas.data.Delivery
+import com.gyg.ventas.data.supplierKey
 import com.gyg.ventas.data.ProductPresentation
 import com.gyg.ventas.data.Sale
 import com.gyg.ventas.data.Expense
 import com.gyg.ventas.data.StoreRepository
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
-import java.text.NumberFormat
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.Instant
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-
-private val money = NumberFormat.getCurrencyInstance(Locale.forLanguageTag("es-CL")).apply { maximumFractionDigits = 0 }
-internal fun clp(value: Long) = money.format(value)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -74,33 +67,7 @@ class MainActivity : ComponentActivity() {
         }
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         setContent {
-            MaterialTheme(colorScheme = lightColorScheme(
-                primary = Color(0xFF174C3E), onPrimary = Color(0xFFFFFFFF),
-                secondary = Color(0xFFF3B644), onSecondary = Color(0xFF211A10),
-                tertiary = Color(0xFF9A4F3B),
-                background = Color(0xFFF6F6F1), onBackground = Color(0xFF252923),
-                surface = Color(0xFFFFFFFF), onSurface = Color(0xFF252923),
-                surfaceVariant = Color(0xFFEAE8E1), onSurfaceVariant = Color(0xFF686D66),
-                primaryContainer = Color(0xFFE2EAE4), onPrimaryContainer = Color(0xFF24392F),
-                secondaryContainer = Color(0xFFF4E8D1), onSecondaryContainer = Color(0xFF57401E),
-                surfaceContainerLowest = Color(0xFFFFFFFF), surfaceContainerLow = Color(0xFFFAF9F5),
-                surfaceContainer = Color(0xFFECEFE9), surfaceContainerHigh = Color(0xFFE9E8E2),
-                surfaceContainerHighest = Color(0xFFDFE0D9), outline = Color(0xFFC9CDC5),
-                outlineVariant = Color(0xFFE0E2DB)
-            ), typography = Typography(
-                displayLarge = TextStyle(fontSize = 44.sp, lineHeight = 50.sp, fontWeight = FontWeight.Bold),
-                headlineLarge = TextStyle(fontSize = 32.sp, lineHeight = 38.sp, fontWeight = FontWeight.Bold),
-                headlineMedium = TextStyle(fontSize = 26.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold),
-                headlineSmall = TextStyle(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold),
-                titleLarge = TextStyle(fontSize = 20.sp, lineHeight = 25.sp, fontWeight = FontWeight.SemiBold),
-                titleMedium = TextStyle(fontSize = 16.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold),
-                titleSmall = TextStyle(fontSize = 14.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold),
-                bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 23.sp),
-                bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 20.sp),
-                bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 17.sp),
-                labelLarge = TextStyle(fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium),
-                labelMedium = TextStyle(fontSize = 11.sp, lineHeight = 15.sp, fontWeight = FontWeight.Medium)
-            )) { AppRoot() }
+            GygTheme { AppRoot() }
         }
     }
 }
@@ -170,8 +137,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-
-
 @Composable private fun RestockDialog(product: Product, onDismiss: () -> Unit, onAdd: (Long, (String?) -> Unit) -> Unit) {
     var amount by remember(product.id, product.saleLabel) { mutableStateOf("") }
     var busy by remember(product.id) { mutableStateOf(false) }
@@ -182,7 +147,7 @@ class MainActivity : ComponentActivity() {
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(product.name, fontWeight = FontWeight.SemiBold)
             Text("Stock actual: ${product.stock}")
-            amount.toLongOrNull()?.takeIf { it in 1L..10000000L }?.let {
+            amount.toLongOrNull()?.takeIf { product.unitsPerSale in 1..1_000L && it in 1..(10_000_000L - product.stock) / product.unitsPerSale }?.let {
                 Text("Nuevo stock: ${product.stock + it * product.unitsPerSale} unidades", fontWeight = FontWeight.Bold)
             }
             if (!product.active) Text("Este producto fue retirado. Al sumar stock volverá a estar disponible para la venta.")
@@ -194,7 +159,7 @@ class MainActivity : ComponentActivity() {
             val quantity = amount.toLongOrNull()
             if (quantity == null || quantity <= 0) error = "Ingresa una cantidad mayor que cero."
             else if (product.unitsPerSale <= 0L) error = "Revisa las unidades del pack."
-            else if (quantity > 10_000_000L / product.unitsPerSale) error = "La cantidad supera 10.000.000 de unidades."
+            else if (quantity > (10_000_000L - product.stock) / product.unitsPerSale) error = "El stock superaría 10.000.000 de unidades."
             else { busy = true; onAdd(quantity) { message -> busy = false; error = message.orEmpty() } }
         }) { Text(if (busy) "Guardando…" else if (product.active) "Sumar stock" else "Reactivar y sumar") } },
         dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("Cancelar") } }
@@ -285,16 +250,22 @@ class MainActivity : ComponentActivity() {
         onDispose { sub.remove() }
     }
 
-    DisposableEffect(repo) {
-        val reg = repo.observeProducts({ freshProducts ->
-            products = freshProducts
-            cart.toMap().forEach { (key, pair) ->
-                val quantity = pair.second
-                val latest = freshProducts.firstOrNull { it.id == pair.first.id && it.active }
-                val option = latest?.optionForBarcode(pair.first.barcode)
-                if (option == null) cart.remove(key) else cart[key] = option to quantity
+    var catalogReady by remember { mutableStateOf(false) }
+    var catalogError by remember { mutableStateOf("") }
+    var retryCatalog by remember { mutableIntStateOf(0) }
+    DisposableEffect(repo, retryCatalog) {
+        val reg = repo.observeProducts({ freshProducts, current ->
+            catalogReady = current
+            catalogError = ""
+            // Partial cache snapshots must never remove lines from a pending order.
+            if (current) {
+                products = freshProducts
+                cart.updateStock(freshProducts)
             }
-        }, { error = it })
+        }, {
+            catalogReady = false
+            catalogError = it
+        })
         onDispose { reg.remove() }
     }
     var synced by remember(selectedDate) { mutableStateOf(false) }
@@ -340,26 +311,11 @@ class MainActivity : ComponentActivity() {
         else permission.launch(android.Manifest.permission.CAMERA)
     }
     var inventoryQuery by remember { mutableStateOf("") }
-    var showScanner by remember { mutableStateOf(false) }
+    var scanUse by remember { mutableStateOf<ScanUse?>(null) }
     var scannerCallback by remember { mutableStateOf<((String) -> Unit)?>(null) }
-    fun scan(onCode: (String) -> Unit) { scannerCallback = onCode; showScanner = true }
-    fun changeQuantity(product: Product, delta: Long) {
-        if (saleBusy) return
-        val key = cartKey(product)
-        val next = (cart[key]?.second ?: 0L) + delta
-        val reserved = cart.values.filter { it.first.id == product.id }.sumOf { it.first.unitsPerSale * it.second }
-        val available = (product.stock - reserved).coerceAtLeast(0L)
-        error = when {
-            next > 10_000L && delta > 0 -> "Máximo 10.000 por formato."
-            delta > 0 && key !in cart && cart.size >= 56 -> "Máximo 56 productos o formatos distintos por venta."
-            delta > 0 && delta * product.unitsPerSale > available ->
-                "Stock insuficiente para ${product.name}. Quedan $available unidades fuera del carrito."
-            else -> {
-                if (next <= 0L) cart.remove(key) else cart[key] = product to next
-                ""
-            }
-        }
-        info = ""
+    fun scan(use: ScanUse, onCode: (String) -> Unit) {
+        scannerCallback = onCode
+        scanUse = use
     }
     fun selectSection(section: Tab) {
         tab = section
@@ -422,6 +378,16 @@ class MainActivity : ComponentActivity() {
         bottomBar = { if (menuScreen == null && !typing) StoreNavigation(tab, ::selectSection) }
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).background(MaterialTheme.colorScheme.background)) {
+            if (catalogError.isNotBlank()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("No se pudo sincronizar el inventario.", Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = { catalogError = ""; retryCatalog++ }) { Text("Reintentar") }
+                }
+            } else if (!catalogReady && menuScreen == null && tab != Tab.HISTORY) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text("Esperando conexión con el inventario…", Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.bodySmall)
+            }
             if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
             if (info.isNotBlank() && !showMonthlyReport) Text(info, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
             if (showMonthlyReport) {
@@ -442,20 +408,20 @@ class MainActivity : ComponentActivity() {
                     }, onScanInvoice = ::captureInvoice
                 )
             } else when (tab) {
-                Tab.INVENTORY -> InventoryScreen(products, inventoryQuery, { inventoryQuery = it }, { editor = it }, { productToDelete = it }, { productToRestock = it }, { scan { code ->
-                    val matches = products.mapNotNull { it.optionForBarcode(code) }
-                    if (matches.size > 1) { error = "Código duplicado. Revisa el inventario."; return@scan }
-                    val option = matches.singleOrNull()
-                    if (option != null) productToRestock = option else editor = Product(barcode = code)
-                } })
-                Tab.SALE -> SalesScreen(products.filter { it.active }, cart, ::changeQuantity, { query = it }, query, { scan { code ->
-                    val matches = products.mapNotNull { if (it.active) it.optionForBarcode(code) else null }
-                    if (matches.size > 1) { error = "Código duplicado. Revisa el inventario."; return@scan }
-                    val p = matches.singleOrNull()
-                    if (p == null) error = "No hay un producto activo con código $code."
-                    else changeQuantity(p, 1)
-                } }, saleBusy, { change, payment ->
-                    if (!saleBusy) {
+                Tab.INVENTORY -> InventoryScreen(products, inventoryQuery, { inventoryQuery = it }, { editor = it }, { productToDelete = it }, { productToRestock = it }, {
+                    scan(ScanUse.INVENTORY) { code ->
+                        val match = products.lookupLabel(code)
+                        when {
+                            match.ambiguous -> error = "Código duplicado. Revisa el inventario."
+                            match.item != null -> productToRestock = match.item
+                            else -> editor = Product(barcode = code)
+                        }
+                    }
+                })
+                Tab.SALE -> SalesScreen(products, cart, { query = it }, query, saleBusy, catalogReady,
+                    onNotice = { error = it.orEmpty(); info = "" },
+                    onConfirm = { change, payment ->
+                    if (!saleBusy && catalogReady && cart.isNotEmpty() && cart.revisions(products).isEmpty()) {
                         saleBusy = true
                         val order = cart.values.associate { it.first to it.second }
                         session.scope.launch {
@@ -472,7 +438,7 @@ class MainActivity : ComponentActivity() {
         }
     }
     expense?.let { form ->
-        ExpenseEditorDialog(products, vendors, { directory = true }, ::scan, form, ::captureInvoice, { expense = null }) {
+        ExpenseEditorDialog(products, vendors, { directory = true }, { receive -> scan(ScanUse.RECEIPT, receive) }, form, ::captureInvoice, { expense = null }) {
             description, amount, category, source, delivery ->
             session.scope.launch {
                 try {
@@ -480,7 +446,8 @@ class MainActivity : ComponentActivity() {
                     reportMonth = YearMonth.now(businessZone)
                     expense = null
                     error = ""
-                    info = "Gasto registrado · " + clp(amount)
+                    info = if (delivery.folio.isNotBlank()) "Factura ${delivery.folio} guardada · ${clp(amount)}"
+                        else "Gasto registrado · ${clp(amount)}"
                 } catch (e: Exception) {
                     form.error.value = e.localizedMessage ?: "No se pudo guardar el gasto."
                 } finally { form.saving.value = false }
@@ -492,10 +459,29 @@ class MainActivity : ComponentActivity() {
         camera = false
         expense = (expense ?: ExpenseForm()).apply { applyScan(draft, vendors) }
     }
-    if (showScanner) BarcodeScannerDialog(onBarcode = { code -> showScanner = false; scannerCallback?.invoke(code); scannerCallback = null }, onDismiss = { showScanner = false; scannerCallback = null })
-    if (directory) VendorDirectory(vendors, repo) { directory = false }
-    if (productToRestock != null) RestockDialog(product = productToRestock!!, onDismiss = { productToRestock = null }, onAdd = { quantity, report -> scope.launch { try { val factor = productToRestock!!.unitsPerSale; require(quantity <= Long.MAX_VALUE / factor) { "La cantidad es demasiado grande." }; val addition = quantity * factor; val totalStock = repo.addStock(productToRestock!!.id, addition, reactivate = !productToRestock!!.active); info = "Stock actualizado: $totalStock unidades."; error = ""; productToRestock = null; report(null) } catch (e: Exception) { report(e.localizedMessage ?: "No se pudo agregar stock.") } } })
-    if (editor != null) ProductEditorDialog(product = editor!!, onDismiss = { editor = null }, onScan = { _, receive -> scan(receive) }, onSave = { p, report -> scope.launch { try { repo.saveProduct(p, requireNotNull(editor)); info = "Producto guardado."; error = ""; editor = null; report(null) } catch (e: Exception) { report(e.localizedMessage ?: "No se pudo guardar el producto.") } } })
+    if (directory) VendorDirectory(vendors, repo, expense?.supplierName?.value,
+        onSaved = { supplier -> expense?.selectSupplier(supplier); directory = false },
+        dismiss = { directory = false })
+    productToRestock?.let { selected ->
+        val fresh = products.firstOrNull { it.id == selected.id }?.optionForBarcode(selected.barcode)
+        val current = fresh?.takeIf { it.sameFormat(selected) } ?: selected
+        RestockDialog(product = current, onDismiss = { productToRestock = null }, onAdd = { quantity, report ->
+            scope.launch {
+                try {
+                    check(catalogReady) { "Espera a que se sincronice el inventario." }
+                    check(fresh != null && fresh.sameFormat(selected)) { "El producto cambió. Vuelve a escanearlo." }
+                    val totalStock = repo.addStock(selected, quantity)
+                    info = "Stock actualizado: $totalStock unidades."
+                    error = ""
+                    productToRestock = null
+                    report(null)
+                } catch (e: Exception) {
+                    report(e.localizedMessage ?: "No se pudo agregar stock.")
+                }
+            }
+        })
+    }
+    if (editor != null) ProductEditorDialog(product = editor!!, onDismiss = { editor = null }, onScan = { pack, receive -> scan(if (pack) ScanUse.PACK_CODE else ScanUse.UNIT_CODE, receive) }, onSave = { p, report -> scope.launch { try { repo.saveProduct(p, requireNotNull(editor)); info = "Producto guardado."; error = ""; editor = null; report(null) } catch (e: Exception) { report(e.localizedMessage ?: "No se pudo guardar el producto.") } } })
     if (productToDelete != null) AlertDialog(
         onDismissRequest = { productToDelete = null },
         title = { Text("Retirar producto") },
@@ -518,18 +504,15 @@ class MainActivity : ComponentActivity() {
         confirmButton = { TextButton(enabled = !saleActionBusy, onClick = { val sale = saleToDelete!!; saleActionBusy = true; scope.launch { try { repo.deleteSale(sale); info = "Venta anulada y stock devuelto al inventario."; error = ""; saleToDelete = null } catch (e: Exception) { error = e.localizedMessage ?: "No se pudo anular la venta."; saleToDelete = null } finally { saleActionBusy = false } } }) { Text(if (saleActionBusy) "Procesando…" else "Anular venta") } },
         dismissButton = { TextButton(enabled = !saleActionBusy, onClick = { saleToDelete = null }) { Text("Cancelar") } }
     )
-}
-
-internal fun searchProducts(products: List<Product>, query: String): List<Product> {
-    fun normalize(value: String) = java.text.Normalizer.normalize(value.lowercase(), java.text.Normalizer.Form.NFD)
-        .filter { it.isLetterOrDigit() }
-    val terms = query.trim().split(' ').map(::normalize).filter { it.isNotEmpty() }
-    if (terms.isEmpty()) return products
-    return products.filter { item ->
-        val index = normalize(item.name + " " + item.barcode + " " +
-            item.presentations.joinToString(" ") { it.name + " " + it.barcode })
-        terms.all { index.contains(it) }
-    }.sortedByDescending { it.optionForBarcode(query.trim()) != null }
+    scanUse?.let { use ->
+        BarcodeScannerDialog(products, onBarcode = { code ->
+            val callback = scannerCallback
+            scanUse = null
+            scannerCallback = null
+            callback?.invoke(code)
+        }, onDismiss = { scanUse = null; scannerCallback = null },
+            use = use, editId = editor?.id, catalogReady = catalogReady)
+    }
 }
 
 @Composable private fun ProductEditorDialog(product: Product, onDismiss: () -> Unit, onScan: (Boolean, (String) -> Unit) -> Unit, onSave: (Product, (String?) -> Unit) -> Unit) {
@@ -599,7 +582,8 @@ internal fun searchProducts(products: List<Product>, query: String): List<Produc
             else if (name.trim().length > 120) saveError = "El nombre admite hasta 120 caracteres."
             else if (barcode.trim().length > 32 || (hasPack && packBarcode.trim().length > 32)) saveError = "Cada código admite hasta 32 caracteres."
             else if (hasPack && packName.trim().length > 50) saveError = "El nombre del pack admite hasta 50 caracteres."
-            else if (hasPack && packBarcode.isNotBlank() && barcode.trim() == packBarcode.trim()) saveError = "La unidad y el pack necesitan códigos distintos."
+            else if (hasPack && packBarcode.isNotBlank() && (barcode.trim() == packBarcode.trim() ||
+                equivalentGtin(barcode.trim()) == packBarcode.trim())) saveError = "La unidad y el pack necesitan códigos distintos."
             else if ((stock.toLongOrNull() ?: -1L) !in 0L..10000000L || (minStock.toLongOrNull() ?: -1L) !in 0L..10000000L) saveError = "Ingresa stock y mínimo entre 0 y 10.000.000."
             else if (cost.isNotBlank() && (cost.toLongOrNull() ?: -1L) !in 0L..100_000_000L) saveError = "Revisa el costo."
             else if (basePrice > 100000000L || (hasPack && (units > 1000L || packValue > 100000000L))) saveError = "Máximo 1.000 unidades por pack y $100.000.000 por precio."
@@ -612,48 +596,6 @@ internal fun searchProducts(products: List<Product>, query: String): List<Produc
             }
         }, shape = RoundedCornerShape(9.dp), colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)) { Text(if (saving) "Guardando…" else "Guardar producto", fontWeight = FontWeight.SemiBold) } },
         dismissButton = { TextButton(enabled = !saving, onClick = onDismiss) { Text("Cancelar") } }
-    )
-}
-
-@Composable
-internal fun ChangeDialog(total: Long, dismiss: () -> Unit, confirm: (Long) -> Unit) {
-    var cash by remember(total) { mutableStateOf("") }
-    val received = cash.toLongOrNull() ?: 0L
-    val change = received - total
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text("Cobrar " + clp(total), fontWeight = FontWeight.Bold) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(cash, { cash = it.filter(Char::isDigit).take(10) },
-                    label = { Text("Efectivo recibido") }, singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth())
-                val options = listOf(1000L, 2000L, 5000L, 10000L, 20000L)
-                    .map { (total / it + 1) * it }.distinct().take(3)
-                (listOf(total) + options).chunked(2).forEach { pair ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        pair.forEach { value ->
-                            OutlinedButton(onClick = { cash = value.toString() }, modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(4.dp)) {
-                                Text(if (value == total) "Exacto" else clp(value))
-                            }
-                        }
-                    }
-                }
-                if (cash.isNotBlank()) {
-                    Surface(color = if (change < 0) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(12.dp)) {
-                        Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                            Text(if (change < 0) "Falta por recibir" else "Vuelto a entregar")
-                            Text(clp(kotlin.math.abs(change)), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = { Button(enabled = change >= 0, onClick = { confirm(change) }) { Text("Registrar venta") } },
-        dismissButton = { TextButton(onClick = dismiss) { Text("Volver") } }
     )
 }
 
@@ -916,47 +858,16 @@ private fun CashBalance(day: String, sales: List<Sale>, dismiss: () -> Unit) {
     }
 }
 
-@Composable internal fun GygGlyph(kind: String, color: Color, size: androidx.compose.ui.unit.Dp) {
-    Canvas(Modifier.size(size)) {
-        val s = this.size.width / 24f
-        val stroke = 1.8f * s
-        fun line(x1: Float, y1: Float, x2: Float, y2: Float) = drawLine(color, androidx.compose.ui.geometry.Offset(x1 * s, y1 * s), androidx.compose.ui.geometry.Offset(x2 * s, y2 * s), strokeWidth = stroke, cap = androidx.compose.ui.graphics.StrokeCap.Round)
-        when (kind) {
-            "stock" -> {
-                drawRoundRect(color, androidx.compose.ui.geometry.Offset(3*s, 4*s), androidx.compose.ui.geometry.Size(18*s, 16*s), androidx.compose.ui.geometry.CornerRadius(2*s), style = androidx.compose.ui.graphics.drawscope.Stroke(stroke))
-                line(3f, 9f, 21f, 9f); line(12f, 9f, 12f, 20f); line(7f, 4f, 7f, 9f); line(17f, 4f, 17f, 9f)
-            }
-            "sale" -> {
-                line(3f, 5f, 6f, 5f); line(6f, 5f, 8f, 16f); line(8f, 16f, 19f, 16f); line(19f, 16f, 21f, 8f); line(7f, 8f, 21f, 8f)
-                drawCircle(color, 1.35f*s, androidx.compose.ui.geometry.Offset(10*s, 20*s)); drawCircle(color, 1.35f*s, androidx.compose.ui.geometry.Offset(18*s, 20*s))
-            }
-            "history" -> {
-                drawCircle(color, 9*s, androidx.compose.ui.geometry.Offset(12*s, 12*s), style = androidx.compose.ui.graphics.drawscope.Stroke(stroke))
-                line(12f, 6f, 12f, 12f); line(12f, 12f, 17f, 14f); line(3f, 5f, 3f, 10f); line(3f, 5f, 8f, 5f)
-            }
-            "scan" -> {
-                line(4f, 9f, 4f, 4f); line(4f, 4f, 9f, 4f); line(15f, 4f, 20f, 4f); line(20f, 4f, 20f, 9f)
-                line(4f, 15f, 4f, 20f); line(4f, 20f, 9f, 20f); line(15f, 20f, 20f, 20f); line(20f, 20f, 20f, 15f)
-                line(9f, 8f, 9f, 16f); line(12f, 7f, 12f, 17f); line(15f, 9f, 15f, 15f)
-            }
-            else -> {
-                drawRoundRect(color, androidx.compose.ui.geometry.Offset(5*s, 2*s), androidx.compose.ui.geometry.Size(14*s, 20*s), androidx.compose.ui.geometry.CornerRadius(2*s), style = androidx.compose.ui.graphics.drawscope.Stroke(stroke))
-                line(8f, 8f, 16f, 8f); line(8f, 12f, 16f, 12f); line(8f, 16f, 14f, 16f)
-            }
-        }
-    }
-}
-
-@Composable internal fun EmptyState(title: String, detail: String) { Column(Modifier.fillMaxWidth().padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) { Text(title, style = MaterialTheme.typography.titleMedium); Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) } }
-internal fun cartKey(product: Product): String = "${product.id}|${product.barcode}"
-
 private val businessTime = DateTimeFormatter.ofPattern("HH:mm", Locale.forLanguageTag("es-CL")).withZone(businessZone)
 private fun formatDay(day: String): String = try { LocalDate.parse(day).format(DateTimeFormatter.ofPattern("EEEE d 'de' MMMM yyyy", Locale.forLanguageTag("es-CL")).withLocale(Locale.forLanguageTag("es-CL"))).replaceFirstChar { it.uppercase(Locale.forLanguageTag("es-CL")) } } catch (_: Exception) { day }
 private fun pickDate(context: android.content.Context, key: String, onSelected: (String) -> Unit, repo: StoreRepository) { val d = repo.parseDay(key); DatePickerDialog(context, { _, y, m, day -> onSelected(repo.dateKey(LocalDate.of(y, m + 1, day))) }, d.year, d.monthValue - 1, d.dayOfMonth).show() }
 
-@Composable private fun VendorDirectory(vendors: List<Supplier>, repo: StoreRepository, dismiss: () -> Unit) {
+@Composable private fun VendorDirectory(
+    vendors: List<Supplier>, repo: StoreRepository, suggestion: String?,
+    onSaved: (Supplier) -> Unit, dismiss: () -> Unit
+) {
     var original by remember { mutableStateOf<Supplier?>(null) }
-    var edit by remember { mutableStateOf(Supplier("", "", "")) }
+    var edit by remember { mutableStateOf(Supplier("", suggestion.orEmpty().take(100), "")) }
     var message by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -980,12 +891,17 @@ private fun pickDate(context: android.content.Context, key: String, onSelected: 
             saving = true
             scope.launch {
                 try {
-                    require(vendors.none { it.id != draft.id && it.name.equals(draft.name.trim(), true) }) { "Ese proveedor ya existe." }
-                    repo.saveSupplier(draft, original)
-                    edit = Supplier("", "", "")
-                    message = "Guardado en la nube."
+                    require(vendors.none { it.id != draft.id && supplierKey(it.name) == supplierKey(draft.name) }) {
+                        "Ese proveedor ya existe. Selecciónalo en el catálogo."
+                    }
+                    val saved = repo.saveSupplier(draft, original)
+                    if (suggestion != null) onSaved(saved) else {
+                        edit = Supplier("", "", "")
+                        original = null
+                        message = "Guardado en la nube."
+                    }
                 } catch (e: Exception) { message = e.message.orEmpty() } finally { saving = false }
             }
-        }) { Text("Guardar") }
+        }) { Text(if (suggestion != null) "Guardar y elegir" else "Guardar") }
     }, dismissButton = { TextButton(enabled = !saving, onClick = dismiss) { Text("Volver") } })
 }

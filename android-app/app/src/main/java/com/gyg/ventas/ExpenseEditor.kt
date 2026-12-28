@@ -24,14 +24,6 @@ import androidx.compose.ui.window.DialogProperties
 import com.gyg.ventas.data.Delivery
 import com.gyg.ventas.data.Product
 import com.gyg.ventas.data.Supplier
-import java.text.Normalizer
-
-internal fun matchSupplier(name: String, vendors: List<Supplier>): Supplier? {
-    fun key(value: String) = Normalizer.normalize(value.lowercase(), Normalizer.Form.NFD)
-        .filter { it.isLetterOrDigit() }
-    val target = key(name)
-    return if (target.isBlank()) null else vendors.singleOrNull { key(it.name) == target }
-}
 
 @Composable
 internal fun ExpenseEditorDialog(
@@ -47,48 +39,56 @@ internal fun ExpenseEditorDialog(
     var saving by form.saving
     var error by form.error
     var fromTill by form.fromTill
-    var vendor by form.vendor
+    val vendor by form.vendor
+    val supplierName by form.supplierName
     var picking by remember { mutableStateOf(false) }
     var folio by form.folio
     var receive by form.receive
     val quantities = form.quantities
     val formats = form.formats
     val received = formats.values.groupBy { it.id }.mapValues { (_, entries) ->
-        entries.sumOf { (quantities[cartKey(it)]?.toLongOrNull() ?: 0L) * it.unitsPerSale }
+        entries.sumOf {
+            val count = quantities[cartKey(it)]?.toLongOrNull()?.takeIf { n -> n in 1L..10_000_000L } ?: 0L
+            count * it.unitsPerSale
+        }
     }
     val categories = listOf("Compras", "Servicios", "Transporte", "Mantención", "Otros")
     val buying = category == "Compras"
     val restocking = buying && receive
 
-    var confirmMissing by remember { mutableStateOf(false) }
-    fun submit(confirmed: Boolean = false) {
+    val hasInvoice = invoice != null || folio.isNotBlank()
+    val matched = vendor ?: matchSupplier(supplierName, vendors)
+    var confirmSupplier by remember { mutableStateOf<String?>(null) }
+    fun submit(confirmedName: String? = null) {
         if (saving) return
         val value = pesos(amount)
+        val delivery = try {
+            form.delivery(vendors, received)
+        } catch (e: IllegalArgumentException) {
+            error = e.message.orEmpty()
+            return
+        }
+        val detail = description.trim().ifBlank { delivery.supplier?.name.orEmpty() }
         error = when {
-            description.isBlank() -> "Escribe el detalle o el proveedor."
-            description.length > 200 -> "El detalle admite hasta 200 caracteres."
+            detail.isBlank() -> "Escribe el detalle o el proveedor."
+            detail.length > 200 -> "El detalle admite hasta 200 caracteres."
             value == null -> "Usa pesos enteros entre $1 y $1.000.000.000."
-            buying && vendor != null && folio.isNotBlank() &&
-                !folio.trim().uppercase().matches(Regex("[A-Z0-9-]{1,32}")) -> "Revisa el folio de la factura."
             restocking && (quantities.isEmpty() || received.values.any { it !in 1L..10_000_000L } ||
                 quantities.values.any { (it.toLongOrNull() ?: 0L) !in 1L..10_000_000L }) ->
                 "Agrega productos y cantidades válidas."
+            restocking -> received.firstNotNullOfOrNull { (id, units) ->
+                products.find { it.id == id }.receiptWarning(formats.values.filter { it.id == id }, units)
+            }.orEmpty()
             else -> ""
         }
         if (error.isNotEmpty() || value == null) return
-        if (invoice != null && !confirmed && (!buying || vendor == null || folio.isBlank())) {
-            confirmMissing = true
+        val newContact = delivery.supplier?.takeIf { it.id.isEmpty() }
+        if (newContact != null && confirmedName != newContact.name) {
+            confirmSupplier = newContact.name
             return
         }
-        val delivery = Delivery(
-            supplier = vendor.takeIf { buying },
-            folio = if (buying && vendor != null) folio else "",
-            units = if (restocking) received else emptyMap(),
-            fromTill = fromTill,
-            formats = if (restocking) formats.values.toList() else emptyList()
-        )
         saving = true
-        onSave(description.trim(), value, category, if (invoice == null) "Manual" else "Factura (OCR)", delivery)
+        onSave(detail, value, category, if (invoice == null) "Manual" else "Factura (OCR)", delivery)
     }
 
     Dialog(onDismissRequest = { if (!saving) onDismiss() },
@@ -104,9 +104,43 @@ internal fun ExpenseEditorDialog(
                 Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (invoice != null) InvoiceSuggestion(invoice, saving, retry)
-                    OutlinedTextField(description, { description = it; error = "" }, enabled = !saving,
-                        modifier = Modifier.fillMaxWidth(), label = { Text("Detalle o proveedor") },
-                        singleLine = true, shape = RoundedCornerShape(14.dp))
+                    if (invoice == null) ExpenseDetail(description, !saving) { description = it; error = "" }
+                    Box {
+                        ChoiceField("Proveedor", vendor?.name ?: "Elegir del catálogo", !saving) { picking = true }
+                        DropdownMenu(picking, { picking = false }) {
+                            DropdownMenuItem(text = { Text(if (hasInvoice) "Escribir otro proveedor" else "Sin proveedor") },
+                                onClick = { form.selectSupplier(null); picking = false })
+                            vendors.forEach { item ->
+                                DropdownMenuItem(text = { Text(item.name) }, onClick = {
+                                    form.selectSupplier(item)
+                                    picking = false
+                                })
+                            }
+                            DropdownMenuItem(text = { Text("Administrar proveedores") }, onClick = { picking = false; manage() })
+                        }
+                    }
+                    if (hasInvoice && vendor == null) {
+                        OutlinedTextField(supplierName, form::editSupplierName,
+                            label = { Text("Nombre del proveedor") }, singleLine = true, enabled = !saving,
+                            modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
+                            supportingText = { Text(when {
+                                matched != null -> "Se vinculará con ${matched.name}."
+                                supplierName.isBlank() -> "Elige uno del catálogo o escribe el nombre de la empresa."
+                                else -> "Si es nuevo, podrás crearlo al guardar."
+                            }) })
+                    }
+                    OutlinedTextField(folio, {
+                        if (invoice == null && folio.isBlank() && supplierName.isBlank() && vendor == null) {
+                            matchSupplier(description, vendors)?.let { form.selectSupplier(it) }
+                        }
+                        folio = it
+                        error = ""
+                    }, label = { Text(if (invoice != null) "Folio de factura" else "Folio de factura (opcional)") },
+                        singleLine = true, modifier = Modifier.fillMaxWidth(), enabled = !saving,
+                        isError = invoice != null && folio.isBlank(), shape = RoundedCornerShape(14.dp))
+                    if (invoice != null && folio.isBlank()) Text(
+                        "Escribe el número que aparece debajo de «Factura electrónica».",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                     OutlinedTextField(amount, { amount = it; error = "" }, enabled = !saving,
                         modifier = Modifier.fillMaxWidth(), label = { Text("Monto en pesos (CLP)") },
                         prefix = { Text("$") }, singleLine = true,
@@ -120,37 +154,7 @@ internal fun ExpenseEditorDialog(
                             }
                         }
                     }
-                    if (buying) {
-                        Box {
-                            ChoiceField("Proveedor", vendor?.name ?: "Elegir proveedor", !saving) { picking = true }
-                            DropdownMenu(picking, { picking = false }) {
-                                DropdownMenuItem(text = { Text("Sin proveedor") }, onClick = {
-                                    vendor = null
-                                    picking = false
-                                    folio = invoice?.folio.orEmpty()
-                                })
-                                vendors.forEach { item ->
-                                    DropdownMenuItem(text = { Text(item.name) }, onClick = {
-                                        if (description.isBlank() || description == vendor?.name) description = item.name
-                                        vendor = item
-                                        picking = false
-                                        error = ""
-                                    })
-                                }
-                                DropdownMenuItem(text = { Text("Administrar proveedores") }, onClick = { picking = false; manage() })
-                            }
-                        }
-                        if (vendor != null) {
-                            OutlinedTextField(folio, { folio = it; error = "" }, label = { Text("Folio de factura") },
-                                singleLine = true, modifier = Modifier.fillMaxWidth(), enabled = !saving, shape = RoundedCornerShape(14.dp))
-                            if (invoice != null && folio.isBlank()) Text(
-                                "Sin folio no se pueden detectar facturas duplicadas.", style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.tertiary)
-                        } else if (!invoice?.folio.isNullOrBlank()) {
-                            Text("Selecciona un proveedor para guardar el folio ${invoice.folio} y comprobar duplicados.",
-                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
+                    if (invoice != null) ExpenseDetail(description, !saving) { description = it; error = "" }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     ExpenseToggle("Pagado con efectivo de caja", fromTill, !saving) { fromTill = it }
                     if (buying) {
@@ -167,6 +171,8 @@ internal fun ExpenseEditorDialog(
                         val total = pesos(amount)
                         Text(when {
                             saving -> "Guardando…"
+                            hasInvoice && total != null -> "Guardar factura · ${clp(total)}"
+                            hasInvoice -> "Guardar factura"
                             total == null -> "Guardar gasto"
                             else -> "Guardar gasto · ${clp(total)}"
                         }, fontWeight = FontWeight.Bold)
@@ -175,15 +181,22 @@ internal fun ExpenseEditorDialog(
             }
         }
     }
-    if (confirmMissing) AlertDialog(
-        onDismissRequest = { confirmMissing = false },
-        title = { Text("¿Guardar sin verificar duplicados?") },
-        text = { Text("Para comprobar si la factura ya se registró, elige Compras, selecciona un proveedor y completa el folio. Si continúas, el gasto se guardará sin folio.") },
-        confirmButton = { TextButton(onClick = { confirmMissing = false; submit(confirmed = true) }) {
-            Text("Guardar sin folio")
-        } },
-        dismissButton = { Button(onClick = { confirmMissing = false }) { Text("Revisar datos") } }
-    )
+    confirmSupplier?.let { name ->
+        AlertDialog(
+            onDismissRequest = { confirmSupplier = null },
+            title = { Text("¿Crear proveedor?") },
+            text = { Text("Se añadirá «$name» al catálogo con la factura de folio ${folio.trim().uppercase()}. Si ya existe con otro nombre, elígelo en el catálogo.") },
+            confirmButton = { Button(onClick = { confirmSupplier = null; submit(name) }) { Text("Crear y guardar") } },
+            dismissButton = { TextButton(onClick = { confirmSupplier = null }) { Text("Revisar") } }
+        )
+    }
+}
+
+@Composable
+private fun ExpenseDetail(description: String, enabled: Boolean, change: (String) -> Unit) {
+    OutlinedTextField(description, change, enabled = enabled,
+        modifier = Modifier.fillMaxWidth(), label = { Text("Detalle del gasto") },
+        singleLine = true, shape = RoundedCornerShape(14.dp))
 }
 
 @Composable
@@ -218,20 +231,14 @@ private fun InvoiceSuggestion(invoice: InvoiceDraft, saving: Boolean, retry: () 
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(if (amount == null) "Revisa la lectura" else "Total sugerido", Modifier.weight(1f),
                 fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
-            if (invoice.folio.isNotBlank()) Surface(
-                shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surface.copy(alpha = .78f)
-            ) {
-                Text("Folio ${invoice.folio}", Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                    style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-            }
         }
         if (amount != null) Text(clp(amount), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.primary)
         Text(when {
             invoice.rows.isEmpty() -> "No se distingue el texto. Repite la foto con luz uniforme o completa los datos."
             amount == null -> "No hay un total claro. Incluye el importe final o escríbelo abajo."
-            invoice.supplier.isEmpty() -> "Verifica el monto y escribe el proveedor."
-            else -> "Confirma los datos antes de guardar."
+            invoice.folio.isBlank() -> "Falta el número de factura. Puedes completarlo abajo."
+            else -> "Comprueba el proveedor, el folio y el total."
         }, style = MaterialTheme.typography.bodyMedium)
         FlowRow {
             TextButton(enabled = !saving, onClick = retry) { Text("Repetir foto") }

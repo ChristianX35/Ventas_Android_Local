@@ -1,5 +1,8 @@
 package com.gyg.ventas.data
 
+import com.gyg.ventas.equivalentGtin
+import com.gyg.ventas.stockAfterReceiving
+import com.gyg.ventas.receiptWarning
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.Transaction
 import com.google.firebase.firestore.Source
@@ -92,10 +95,23 @@ class StoreRepository {
         require(description.isNotBlank()) { "Escribe el detalle del gasto." }
         require(amount in 1L..1_000_000_000L) { "Revisa el monto en pesos." }
         val uid = auth.currentUser?.uid ?: error("La sesión expiró. Inicia sesión nuevamente.")
-        val vendor = delivery.supplier
-        val folio = delivery.folio.trim().uppercase()
-        require(folio.isBlank() || vendor != null && folio.matches(Regex("[A-Z0-9-]{1,32}"))) { "Selecciona proveedor y revisa el folio." }
-        val ref = if (folio.isBlank()) expenses.document() else expenses.document("${vendor!!.id}_$folio")
+        val folio = invoiceFolio(delivery.folio)
+        require(source != "Factura (OCR)" || folio.isNotEmpty()) { "Falta el folio de la factura." }
+        require(folio.isEmpty() || delivery.supplier != null) { "Elige un proveedor para guardar el folio." }
+        val proposed = delivery.supplier
+        val newSupplier = proposed != null && proposed.id.isEmpty()
+        val vendor = if (proposed != null && newSupplier) {
+            // A contact created from another phone may not yet be in the local list.
+            val id = newSupplierId(proposed.name)
+            val existing = db.collection("suppliers").get(Source.SERVER).await().documents.filter {
+                supplierKey(it.getString("name").orEmpty()) == supplierKey(proposed.name)
+            }
+            require(existing.size <= 1) { "Elige el proveedor correcto de la lista." }
+            existing.singleOrNull()?.let {
+                Supplier(it.id, it.getString("name").orEmpty(), it.getString("phone").orEmpty())
+            } ?: proposed.copy(id = id, name = proposed.name.trim())
+        } else proposed
+        val ref = if (folio.isBlank()) expenses.document() else expenses.document("${requireNotNull(vendor).id}_$folio")
         val units = delivery.units.toMap()
         val formats = delivery.formats.groupBy { it.id }
         require(units.size <= 50 && units.values.all { it in 1L..10_000_000L }) {
@@ -104,28 +120,26 @@ class StoreRepository {
         require(formats.isEmpty() || formats.keys == units.keys) { "Revisa los productos recibidos y sus formatos." }
         db.runTransaction { tx ->
             check(!tx.get(ref).exists()) { "Esta factura ya se registró para el proveedor." }
-            if (vendor != null) {
-                val current = tx.get(db.collection("suppliers").document(vendor.id))
-                check(current.exists() && current.getString("name") == vendor.name) { "El proveedor cambió. Selecciónalo nuevamente." }
+            val supplierRef = vendor?.let { db.collection("suppliers").document(it.id) }
+            val current = supplierRef?.let { tx.get(it) }
+            val createContact = vendor != null && newSupplier && current?.exists() == false &&
+                vendor.id == newSupplierId(vendor.name)
+            check(vendor == null || createContact || current?.getString("name") == vendor.name) {
+                "El proveedor cambió. Selecciónalo nuevamente."
             }
             val receipts = units.map { (id, qty) ->
                 val product = tx.get(products.document(id))
                 check(product.exists() && product.getBoolean("active") == true) { "Revisa los productos recibidos." }
-                formats[id].orEmpty().forEach { item ->
-                    check(product.getString("name") == item.name) {
-                        "Cambió el producto ${item.name}. Quítalo y vuelve a agregarlo."
-                    }
-                    val matches = if (item.unitsPerSale == 1L) product.getString("barcode").orEmpty() == item.barcode
-                    else (product.get("presentations") as? List<*>)?.any { raw ->
-                        val pack = raw as? Map<*, *>
-                        pack?.get("barcode") == item.barcode && pack.get("units") == item.unitsPerSale
-                    } == true
-                    check(matches) { "Cambió el formato de ${item.name}. Quítalo y vuelve a agregarlo." }
-                }
+                val warning = product.toProduct().receiptWarning(formats[id].orEmpty(), qty)
+                check(warning == null) { warning.orEmpty() }
                 val stock = product.get("stock") as? Long
                 check(stock != null && stock in 0L..10_000_000L) { "Revisa el stock en el inventario." }
                 require(qty <= 10_000_000L - stock) { "Cantidad demasiado alta." }
                 product.reference to (stock + qty)
+            }
+            if (createContact) {
+                tx.set(supplierRef, mapOf("name" to vendor.name, "phone" to "",
+                    "updatedAt" to FieldValue.serverTimestamp()))
             }
             receipts.forEach { (product, stock) -> tx.update(product, "stock", stock, "updatedAt", FieldValue.serverTimestamp()) }
             markMovement(tx, dayKey)
@@ -143,31 +157,41 @@ class StoreRepository {
             })
         }
 
-    suspend fun saveSupplier(v: Supplier, original: Supplier?) {
+    suspend fun saveSupplier(v: Supplier, original: Supplier?): Supplier {
         val collection = db.collection("suppliers")
-        val ref = if (v.id.isEmpty()) collection.document() else collection.document(v.id)
+        val ref = collection.document(v.id.ifEmpty { newSupplierId(v.name) })
+        val saved = v.copy(id = ref.id, name = v.name.trim(), phone = v.phone.trim())
         db.runTransaction { tx ->
+            val stored = tx.get(ref)
             if (v.id.isNotEmpty()) {
-                val stored = tx.get(ref)
                 check(original != null && stored.getString("name") == original.name && stored.getString("phone") == original.phone) {
                     "El contacto cambió. Selecciónalo nuevamente."
                 }
+            } else {
+                check(!stored.exists()) { "Ese proveedor ya existe. Selecciónalo en la lista." }
             }
-            tx.set(ref, mapOf("name" to v.name.trim(), "phone" to v.phone.trim(), "updatedAt" to FieldValue.serverTimestamp()))
+            tx.set(ref, mapOf("name" to saved.name, "phone" to saved.phone, "updatedAt" to FieldValue.serverTimestamp()))
             Unit
         }.await()
+        return saved
     }
 
-    fun observeProducts(onValue: (List<Product>) -> Unit, onError: (String) -> Unit): ListenerRegistration =
-        products.addSnapshotListener { snap, err ->
+    private fun com.google.firebase.firestore.DocumentSnapshot.toProduct(): Product {
+        val formats = (get("presentations") as? List<*>)?.mapNotNull { raw ->
+            val p = raw as? Map<*, *> ?: return@mapNotNull null
+            ProductPresentation(p["name"] as? String ?: "Pack", p["barcode"] as? String ?: "",
+                (p["price"] as? Number)?.toLong() ?: 0L, (p["units"] as? Number)?.toLong() ?: 1L)
+        }.orEmpty()
+        return Product(id, getString("name").orEmpty(), getString("barcode").orEmpty(),
+            getLong("price") ?: 0L, getLong("stock") ?: 0L, getLong("minStock") ?: 0L,
+            getBoolean("active") != false, formats, cost = getLong("cost"))
+    }
+
+    fun observeProducts(onValue: (List<Product>, Boolean) -> Unit, onError: (String) -> Unit): ListenerRegistration =
+        products.addSnapshotListener(com.google.firebase.firestore.MetadataChanges.INCLUDE) { snap, err ->
             if (err != null) { onError(err.localizedMessage ?: "Error leyendo productos"); return@addSnapshotListener }
-            onValue(snap?.documents.orEmpty().map { d ->
-                val presentations = (d.get("presentations") as? List<*>)?.mapNotNull { raw ->
-                    val p = raw as? Map<*, *> ?: return@mapNotNull null
-                    ProductPresentation(p["name"] as? String ?: "Pack", p["barcode"] as? String ?: "", (p["price"] as? Number)?.toLong() ?: 0L, (p["units"] as? Number)?.toLong() ?: 1L)
-                }.orEmpty()
-                Product(d.id, d.getString("name") ?: "", d.getString("barcode") ?: "", d.getLong("price") ?: 0, d.getLong("stock") ?: 0, d.getLong("minStock") ?: 0, d.getBoolean("active") != false, presentations, cost = d.getLong("cost"))
-            })
+            val current = snap != null && !snap.metadata.isFromCache && !snap.metadata.hasPendingWrites()
+            onValue(if (current) snap.documents.map { it.toProduct() } else emptyList(), current)
         }
 
     fun observeSales(dayKey: String, onValue: (List<Sale>, Boolean) -> Unit, onError: (String) -> Unit): ListenerRegistration =
@@ -201,8 +225,12 @@ class StoreRepository {
         val barcode = product.barcode.trim()
         val allBarcodes = (listOf(barcode) + product.presentations.map { it.barcode.trim() }).filter { it.isNotBlank() }
         require(product.presentations.all { it.name.isNotBlank() && it.barcode.isNotBlank() && it.price > 0 && it.units > 1 }) { "Revisa el nombre, código, precio y unidades de cada pack." }
-        require(allBarcodes.distinct().size == allBarcodes.size) { "Los códigos de barras de las presentaciones deben ser distintos." }
-        val duplicates = allBarcodes.flatMap { code -> products.whereEqualTo("barcode", code).get().await().documents + products.whereArrayContains("presentationBarcodes", code).get().await().documents }
+        require(allBarcodes.distinct().size == allBarcodes.size && allBarcodes.none { equivalentGtin(it) in allBarcodes }) { "Los códigos de barras de las presentaciones deben ser distintos." }
+        val checkedCodes = (allBarcodes + allBarcodes.mapNotNull(::equivalentGtin)).distinct()
+        val duplicates = checkedCodes.flatMap { code ->
+            products.whereEqualTo("barcode", code).get(Source.SERVER).await().documents +
+                products.whereArrayContains("presentationBarcodes", code).get(Source.SERVER).await().documents
+        }
         require(duplicates.none { it.id != product.id }) { "Uno de esos códigos de barras ya pertenece a otro producto." }
         val data = mapOf(
             "cost" to product.cost, "name" to product.name.trim(),
@@ -219,12 +247,14 @@ class StoreRepository {
         val ref = if (creating) products.document() else products.document(product.id)
         val oldCodes = if (creating) emptySet() else
             (listOf(original.barcode) + original.presentations.map { it.barcode }).filter { it.isNotBlank() }.toSet()
-        val reservations = (oldCodes + allBarcodes).associateWith { code ->
+        // Read equivalent reservations in the transaction too. Only the exact, stored
+        // barcode gets a reservation so older clients and deployed rules stay compatible.
+        val reservations = (oldCodes + checkedCodes).associateWith { code ->
             db.collection("barcodeOwners").document("b" + code.replace("%", "%25").replace("/", "%2F"))
         }
         db.runTransaction { tx ->
             val owners = reservations.mapValues { tx.get(it.value).getString("productId") }
-            check(allBarcodes.all { owners[it] == null || owners[it] == ref.id }) {
+            check(checkedCodes.all { owners[it] == null || owners[it] == ref.id }) {
                 "Otro producto ya utiliza ese código de barras."
             }
             val saved = if (creating) data else {
@@ -245,7 +275,7 @@ class StoreRepository {
             for ((code, reservation) in reservations) {
                 if (code in allBarcodes && owners[code] == null) {
                     tx.set(reservation, mapOf("productId" to ref.id, "code" to code))
-                } else if (code !in allBarcodes && owners[code] == ref.id) {
+                } else if (code in oldCodes && code !in allBarcodes && owners[code] == ref.id) {
                     tx.delete(reservation)
                 }
             }
@@ -258,16 +288,12 @@ class StoreRepository {
         products.document(product.id).update(mapOf("active" to false, "updatedAt" to FieldValue.serverTimestamp())).await()
     }
 
-    suspend fun addStock(productId: String, quantityReceived: Long, reactivate: Boolean): Long {
-        require(quantityReceived > 0) { "Ingresa una cantidad mayor que cero." }
-        val productRef = products.document(productId)
+    suspend fun addStock(selected: Product, quantityReceived: Long): Long {
+        val productRef = products.document(selected.id)
         return db.runTransaction { tx ->
             val snapshot = tx.get(productRef)
             check(snapshot.exists()) { "El producto ya no existe en el inventario." }
-            check(snapshot.getBoolean("active") != false || reactivate) { "El producto fue retirado. Vuelve a escanearlo para reactivarlo." }
-            val currentStock = snapshot.getLong("stock") ?: 0L
-            check(quantityReceived <= 10000000L - currentStock) { "La cantidad supera el máximo permitido." }
-            val newStock = currentStock + quantityReceived
+            val newStock = snapshot.toProduct().stockAfterReceiving(selected, quantityReceived)
             tx.update(productRef, mapOf("stock" to newStock, "active" to true, "updatedAt" to FieldValue.serverTimestamp()))
             newStock
         }.await()
@@ -306,7 +332,7 @@ class StoreRepository {
                 val units = (storedOption?.get("units") as? Number)?.toLong() ?: 1L
                 val barcode = storedOption?.get("barcode") as? String ?: snapshot.getString("barcode").orEmpty()
                 val label = storedOption?.get("name") as? String ?: "Unidad"
-                check(price > 0 && price == option.price && barcode == option.barcode && units == option.unitsPerSale) { "Revisa el precio o contenido de ${option.saleLabel}." }
+                check(baseName == option.name && label == option.saleLabel && price > 0 && price == option.price && barcode == option.barcode && units == option.unitsPerSale) { "Revisa el precio o contenido de ${option.saleLabel}." }
                 SaleLine(option.id, if (units > 1) "$baseName · $label" else baseName, barcode, price, qty, units, snapshot.getLong("cost"))
             }
             val stockChange = saleLines.groupBy { it.productId }.mapValues { (_, lines) -> lines.sumOf { it.stockUnits } }

@@ -1,5 +1,7 @@
 package com.gyg.ventas
 
+import android.graphics.Bitmap
+import androidx.core.graphics.scale
 import android.util.Size
 import androidx.camera.core.*
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -44,17 +46,40 @@ import kotlinx.coroutines.withTimeout
 
 private suspend fun scanReceipt(capture: ImageCapture): InvoiceDraft {
     // Keep the captured image in memory only. Do not block the UI while decoding the JPEG.
-    val input = capture.takePicture().use { image ->
+    val (bitmap, rotation) = capture.takePicture().use { image ->
         withContext(Dispatchers.Default) {
-            InputImage.fromBitmap(image.toBitmap(), image.imageInfo.rotationDegrees)
+            image.toBitmap() to image.imageInfo.rotationDegrees
         }
     }
-    return withContext(Dispatchers.Default) {
-        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).use { reader ->
-            readInvoice(reader.process(input).await())
-        }
-    }
+    return recognizeReceipt(bitmap, rotation)
 }
+
+internal suspend fun recognizeReceipt(bitmap: Bitmap, rotation: Int): InvoiceDraft =
+    withContext(Dispatchers.Default) {
+        // Camera rotation describes the phone, not the paper. Reuse one bitmap for all
+        // attempts, never mixing the supplier of one reading with the amount of another.
+        val side = maxOf(bitmap.width, bitmap.height)
+        val scale = (1800 / side).coerceIn(1, 3)
+        val input = if (scale == 1) bitmap else bitmap.scale(bitmap.width * scale, bitmap.height * scale)
+        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).use { reader ->
+            suspend fun read(offset: Int): InvoiceDraft {
+                val image = InputImage.fromBitmap(input, (rotation + offset) % 360)
+                return readInvoice(reader.process(image).await())
+            }
+            var best = read(0)
+            if (best.needsRotation()) {
+                // A slow second pass must not lose the first, editable result.
+                kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+                    for (angle in listOf(270, 90, 180)) {
+                        val candidate = read(angle)
+                        if (candidate.readingScore() > best.readingScore()) best = candidate
+                        if (!best.needsRotation()) break
+                    }
+                }
+            }
+            best
+        }
+    }
 
 @Composable
 internal fun ReceiptCamera(cancel: () -> Unit, done: (InvoiceDraft) -> Unit) {
@@ -167,7 +192,7 @@ private fun ReceiptCapture(cancel: () -> Unit, done: (InvoiceDraft) -> Unit, ret
                 message.isNotEmpty() -> message
                 openingFailed -> "La cámara no responde. Vuelve a abrirla o cierra para ingresar el gasto manualmente."
                 !streaming -> "Abriendo la cámara…"
-                else -> "Incluye el proveedor y el total. Toca para enfocar."
+                else -> "Encuadra el folio y el total. Toca el papel para enfocar."
             }, Modifier.padding(horizontal = 20.dp, vertical = 14.dp), style = MaterialTheme.typography.bodyMedium,
                 color = Color.White, textAlign = TextAlign.Center)
             Button(enabled = (streaming || openingFailed) && !busy, modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 16.dp)

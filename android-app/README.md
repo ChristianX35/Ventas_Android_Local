@@ -2,13 +2,42 @@
 
 Aplicación Android nativa en Kotlin y Jetpack Compose para inventario, ventas, gastos e historial diario.
 
+## Versión 1.20.2 · código 25
+
+Para actualizar, abre la APK con la misma firma que tu instalación anterior y elige **Actualizar**. Esta revisión conserva el esquema y las reglas de la versión 1.20.0.
+
+En **Venta**, el lector muestra precio, cantidad y formato. **Añadir y seguir escaneando** evita repetir automáticamente la última etiqueta. Usa **Repetir el último producto** o **Deshacer** si lo necesitas. Toca una cantidad en el carrito para editarla. Elige la forma de pago y confirma en **Registrar venta**. Si cambia el producto mientras cobras, revisa el cambio antes de continuar.
+
+En **Inventario**, el código del pack suma sus unidades al stock compartido. Con 14 unidades y dos packs de seis, el total será 26. Si cambia el formato, vuelve a escanearlo.
+
+## Escanear un producto
+
+1. En **Inventario**, **Venta** o **Gastos y compras**, encuadra el código entre las marcas amarillas. Deja un margen a ambos lados. Toca la etiqueta para enfocar. En cámaras compatibles puedes usar **Acercar 2×** y **Encender luz**.
+2. Si se lee con dificultad, inclina el envase para evitar reflejos. El lector intenta recuperar barras de color, claras sobre un fondo oscuro o deslavadas. Si hay dos códigos en el centro, aísla uno. También puedes elegir **Escribir código a mano**.
+3. Revisa el número, el producto y la presentación. Elige la acción de la pantalla o **Volver a escanear**. El visor trabaja en memoria y no envía imágenes a la tienda.
+
+### Probar sin acceder al negocio
+
+**GYG Prueba** es una aplicación independiente (`com.gyg.lector`). No requiere cuenta, no tiene permiso de Internet y puede instalarse junto a Ventas GYG. En **Practicar una venta** puedes ensayar con productos ficticios. Prueba un pack de seis con el código `12345670` y dos unidades con `5901234123457`. El total es $8.400. Si recibes $10.000, el vuelto es $1.600. Al salir de la práctica se reinicia el inventario de ejemplo. **Probar etiquetas de ejemplo** comprueba el motor con imágenes sintéticas. Para comprobar la óptica del teléfono usa **Escanear un envase**.
+
+Se compila desde `android-app` sin la configuración de la tienda.
+
+```powershell
+.\gradlew.bat -PsoloLector=true :lector:assembleDebug :lector:lintDebug
+```
+
+En macOS sustituye `.\gradlew.bat` por `./gradlew`. La APK queda en `lector/build/outputs/apk/debug/lector-debug.apk`.
+
 ## Leer una factura
 
 1. Abre **⋮ → Gastos y compras → Leer factura** y permite el acceso a la cámara. Incluye el encabezado, el folio y el total. Toca la imagen para enfocar.
 2. Pulsa **Leer factura** y revisa el monto en pesos chilenos. **Ver texto** muestra la lectura completa y **Repetir foto** permite cambiar la captura. Si falta el total o se leen dos importes finales distintos, el campo queda vacío para completarlo a mano.
-3. Revisa el proveedor y el folio. Solo se selecciona automáticamente un proveedor cuando el nombre coincide de forma inequívoca. Para comprobar duplicados se necesitan el proveedor del catálogo y el folio.
-4. Marca **Pagado con efectivo de caja** solo si corresponde. Para recibir mercadería, activa **Sumar mercadería al inventario** e indica los productos y cantidades por unidad o pack. Las líneas de la factura no se agregan automáticamente.
-5. Confirma con **Guardar gasto**. La fecha corresponde al día del registro en Chile. Si el gasto contiene mercadería, el gasto y el cambio de stock se guardan en una transacción.
+3. Revisa el proveedor y el folio. En las facturas de Comercial CCU incluye el recuadro de **Factura electrónica** y la columna **Total factura**. El número puede venir debajo del título, sin prefijo. Si el campo está vacío, escríbelo antes de guardar. Se conservan los ceros iniciales.
+4. Si el proveedor ya existe, elígelo en el catálogo. La app reconoce CCU y Comercial CCU S.A. como el mismo proveedor si solo hay una coincidencia. Para un proveedor nuevo, revisa el nombre y confirma **Crear y guardar**. Cambiar el proveedor o la categoría conserva el folio.
+5. Marca **Pagado con efectivo de caja** solo si corresponde. Para recibir mercadería, activa **Sumar mercadería al inventario** en la categoría Compras e indica los productos y cantidades por unidad o pack. Las líneas de la factura no se agregan automáticamente.
+6. Pulsa **Guardar factura** y comprueba que el folio aparezca en **Movimientos**. El registro usa la fecha del día en Chile. Si ya existe una factura con el mismo proveedor y folio, el sistema evita que se repita el gasto o la recepción. La creación de un proveedor desde la factura, el gasto y la recepción se guardan juntos.
+
+Para un gasto sin factura, usa **Añadir gasto** y deja el folio vacío. Si una factura anterior ya figura como gasto sin número, revisa ese movimiento antes de ingresarla de nuevo. La actualización no puede recuperar un folio que la versión anterior descartó.
 
 El reconocimiento se realiza en el dispositivo. La foto y el texto completo de la lectura no se guardan en Firestore. Los datos del formulario se conservan en memoria al girar el equipo. Puedes usar **Añadir gasto** sin cámara.
 

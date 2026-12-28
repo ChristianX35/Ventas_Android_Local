@@ -4,7 +4,7 @@ package com.gyg.ventas
 private fun invoicePattern(pattern: String) = Regex(pattern, RegexOption.IGNORE_CASE)
 
 private val totalLabel = invoicePattern("""\b(?:total(?:\s+a\s+pagar|\s+factura|\s+clp)?|(?:monto|importe)\s+total|a\s+pagar)\b""")
-private val notPayable = invoicePattern("""\b(sub\s*total|net[oa]|i\.?\s*v\.?\s*a|descuentos?|vuelto|exent[oa]|rut|fecha|[íi]tems?|productos?|unidades|ahorro|impuestos?|cantidad|bultos|pagado|parcial|propina)\b""")
+private val notPayable = invoicePattern("""\b(sub\s*total|net[oa]|i\.?\s*v\.?\s*a|ila|iaba|descuentos?|vuelto|exent[oa]|rut|fecha|[íi]tems?|productos?|unidades|ahorro|impuestos?|cantidad|bultos|pagado|parcial|propina)\b""")
 private val price = invoicePattern("""^\s*[:=]?\s*(?:CLP\s*)?(?:[$]|S(?=\s))?\s*(?:CLP\s*)?(\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d{1,3}(?: \d{3})+|\d{1,10})(?:[.,]00)?\s*(?:CLP)?\s*$""")
 private val spacing = Regex("""[\s\u00a0\u202f]+""")
 private val companyEnding = invoicePattern("""\b(?:ltda|s\.?\s*a|spa|e\.?i\.?r\.?l|limitada)\.?$""")
@@ -14,6 +14,10 @@ private val invoiceNumber = invoicePattern("""^(?:(?:factura(?:\s+electr[oó]nic
 private val misreadNumber = invoicePattern("""^NP\s*([0-9]{1,12})$""")
 private val taxId = invoicePattern("""^r\.?\s*u\.?\s*t\b""")
 private val electronicDocument = invoicePattern("""\belectr[oó]nica\b""")
+internal val invoiceHeading = invoicePattern("""^factura\s+(?:exenta\s+)?electr[oó]nica\s*[:#]?$""")
+private val inlineNumber = invoicePattern("""^factura\s+(?:exenta\s+)?electr[oó]nica\s*[:#]?\s+([0-9]{1,12})$""")
+internal val bareNumber = Regex("""[0-9]{1,12}""")
+private val ccuCompany = invoicePattern("""^comercial\s+c\.?\s*c\.?\s*u\.?(?:\s+s\.?\s*a\.?)?\s*$""")
 private val onlyCurrency = invoicePattern("""[:=\s$]*(?:CLP)?[:=\s$]*""")
 private val issuerLabel = invoicePattern("""^(?:proveedor|emisor|raz[oó]n social(?: del emisor)?)\s*:\s*""")
 private val issuerAndRut = invoicePattern("""\s+r\.?\s*u\.?\s*t\.?\s*[:\d]""")
@@ -29,6 +33,10 @@ internal fun pesos(value: String): Long? {
 }
 
 private fun issuer(lines: List<String>): String {
+    val first = lines.take(12)
+    if (first.any { ccuCompany.matches(it) }) return "COMERCIAL CCU S.A."
+    if (first.any { it.equals("CCU", true) } && first.any { it.equals("COMERCIAL", true) })
+        return "COMERCIAL CCU S.A."
     for (line in lines) {
         if (templateIssuer.matches(line)) return ""
         if (invoiceNumber.matches(line) || misreadNumber.matches(line) || explicitFolio.matches(line) ||
@@ -43,20 +51,31 @@ private fun issuer(lines: List<String>): String {
     return ""
 }
 
-internal fun parseInvoice(source: List<String>, fragments: List<String> = source): InvoiceDraft {
+internal fun parseInvoice(
+    source: List<String>,
+    fragments: List<String> = source,
+    layout: InvoiceLayout? = null
+): InvoiceDraft {
     val rows = source.map { it.replace(spacing, " ").trim() }.filter { it.isNotBlank() }
     val header = fragments.map { it.trim() }.take(16).takeWhile { !recipient.containsMatchIn(it) }
     // A tilted Nº can be read as NP. Only consider this prefix in a tax document header.
     val taxDocument = header.any(taxId::containsMatchIn) && header.any(electronicDocument::containsMatchIn)
-    val folio = header.mapIndexedNotNull { index, line ->
+    val numbers = header.mapIndexedNotNull { index, line ->
+        // Only plain text lacks coordinates. Never pair a number from another column.
+        if (layout == null && invoiceHeading.matches(line)) {
+            val below = header.getOrNull(index + 1).orEmpty()
+            return@mapIndexedNotNull below.takeIf { bareNumber.matches(it) }
+        }
         val candidate = if (separateFolioLabel.matches(line)) {
             val next = header.getOrNull(index + 1) ?: return@mapIndexedNotNull null
             "$line $next"
         } else line
         val label = invoiceNumber.matchEntire(candidate) ?: explicitFolio.matchEntire(candidate)
+            ?: inlineNumber.matchEntire(candidate)
             ?: if (taxDocument) misreadNumber.matchEntire(candidate) else null
         label?.groupValues?.get(1)
-    }.distinct().singleOrNull().orEmpty()
+    }
+    val folio = (numbers + layout?.folios.orEmpty()).distinct().singleOrNull().orEmpty()
 
     val amounts = rows.mapIndexedNotNull { index, row ->
         val label = totalLabel.find(row) ?: return@mapIndexedNotNull null
@@ -68,6 +87,7 @@ internal fun parseInvoice(source: List<String>, fragments: List<String> = source
             if (onlyCurrency.matches(next)) rows.getOrNull(index + 2).orEmpty() else next
         } else tail
         pesos(value)
-    }.distinct()
-    return InvoiceDraft(issuer(header), amounts.singleOrNull()?.toString().orEmpty(), rows, folio)
+    }
+    val amount = (amounts + layout?.totals.orEmpty()).distinct().singleOrNull()
+    return InvoiceDraft(issuer(header), amount?.toString().orEmpty(), rows, folio)
 }
